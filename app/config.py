@@ -25,7 +25,7 @@ DEFAULT_TOOLS_PASSTHROUGH = False
 DEFAULT_COMPRESSION_MODE = "compress"
 
 ENC_PREFIX = "enc:v1:"
-_SENSITIVE_ACCOUNT_FIELDS = ("service_token", "user_id", "xiaomichatbot_ph")
+_SENSITIVE_ACCOUNT_FIELDS = ("service_token", "user_id", "xiaomichatbot_ph", "pass_token", "c_user_id")
 
 
 class SecretBox:
@@ -70,7 +70,7 @@ class SecretBox:
         try:
             return self._load_or_create().decrypt(blob).decode("utf-8")
         except (InvalidToken, Exception) as e:
-            print(f"[Config] decrypt failed ({e}); check .secret_key")
+            logger.error("[Config] decrypt failed (%s); check .secret_key", e)
             return ""
 
 
@@ -80,6 +80,8 @@ class MimoAccount:
     service_token: str
     user_id: str
     xiaomichatbot_ph: str
+    pass_token: str = ""
+    c_user_id: str = ""
     login_time: str = ""
     last_test: str = ""
     is_valid: bool = False
@@ -91,6 +93,8 @@ class MimoAccount:
         d["token_masked"] = (st[:16] + "..." + st[-6:]) if len(st) > 22 else ("***" if st else "")
         d.pop("service_token", None)
         d.pop("xiaomichatbot_ph", None)
+        d.pop("pass_token", None)
+        d.pop("c_user_id", None)
         return d
 
     def to_storage_dict(self, box: SecretBox) -> dict:
@@ -99,6 +103,8 @@ class MimoAccount:
             "service_token": box.encrypt(self.service_token),
             "user_id": box.encrypt(self.user_id),
             "xiaomichatbot_ph": box.encrypt(self.xiaomichatbot_ph),
+            "pass_token": box.encrypt(self.pass_token),
+            "c_user_id": box.encrypt(self.c_user_id),
             "login_time": self.login_time,
             "last_test": self.last_test,
             "is_valid": self.is_valid,
