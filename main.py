@@ -49,7 +49,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Mimo2API",
     description="将小米 Mimo AI 转换为 OpenAI 兼容 API（Chat / Responses）",
-    version="2.6.11",
+    version="2.7.0",
     lifespan=lifespan,
 )
 

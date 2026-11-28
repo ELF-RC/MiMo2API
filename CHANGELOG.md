@@ -2,6 +2,46 @@
 
 本文件记录 MiMo2API 的所有重要变更。
 
+## [v2.7.0] — 2026-11-28
+
+### 新增
+- **自包含运行时（libs/ 内嵌依赖）** — fastapi/uvicorn/httpx/pydantic 等纯 Python 依赖内嵌到 libs/，
+  main.py 启动时自动加入 sys.path，目标「只靠 python3 运行」
+- **纯 Python Fernet（app/pure_crypto.py）** — 去掉 cryptography(C/Rust) 依赖，凭证落盘混淆改用纯标准库实现
+- **统一日志系统（app/logging_setup.py）** — data/logs/ 按日期分文件 + 控制台；请求/上游/工具/压缩全链路日志，
+  敏感凭证脱敏；管理页新增「运行日志」查看面板（GET /api/logs）
+- **data/ 目录统一（app/paths.py）** — 配置/会话/用量/响应/批次全部迁入 data/；config.json 原子写 + 0600
+- **serviceToken 自动续期（app/token_manager.py）** — 用 passToken 重放 serviceLogin 续期，
+  401/403 自动换新重试；临近过期主动续期
+- **一键登录导入（app/login_capture.py）** — Playwright 打开真·小米登录页，登录后自动抓 Cookie 导入
+- **滚动摘要压缩（app/context_manager.py + app/summary_model.py）** — 旧对话压成摘要 + 近期原文保留；
+  识别客户端注入摘要块避免双重压缩；可配置外部摘要模型（省 MiMo 额度）
+- **contexts_tool 服务端上下文记录** — 模型可跨轮次存取最多 25 条重要信息（data/contexts.json），
+  重要度 + 新旧淘汰
+- **原生 toolCalls 透传（v2.6）** — 上游直接下发的 toolCalls 优先采用，命中断开上游 SSE 防失败回执污染；
+  注入格式切换为 ```tool_call fenced JSON（多调用 + few-shot 示例）
+- **工具归属拆分** — 客户端声明过的工具原样回传；contexts_tool/list_files/shell 由服务端执行，
+  混合调用时服务端结果跨轮回灌（对话身份暂存 15 分钟）
+- **对话→账号粘性绑定 + 投递去重** — 同一对话固定同一账号（跨账号指纹识别）；消息指纹登记防并发重发/重放
+- **OpenAI 兼容补强** — max_completion_tokens/top_p/seed 等标准参数、usage details（reasoning/cached）、
+  system_fingerprint、stream_options.include_usage、/v1/embeddings 501、/v1/* 统一 OpenAI 错误格式
+- **管理页全新 UI（HyperOS 设计）** — 明暗主题切换、账号 passToken 字段、摘要模型设置、日志面板、
+  admin 密码管理（reset_admin_password.py）
+
+### 变更
+- **移除 Anthropic 入口** — main.py 不再注册 anthropic_router（app/anthropic_routes.py 保留但未挂载），
+  服务描述改为 OpenAI 兼容（Chat / Responses）
+- 会话 TTL 7 天 → 3 天；sessions.json / config.json 原子写
+- 注入提示词简化：去掉冗长 MiMoML 说明书，改 fenced JSON + 反 antml 声明
+- 旧默认密码 '***' 对齐为 'admin'（仅影响出厂默认值）
+
+### 修复
+- 文本文件上传 Cookie 缺失（NameError 静默失败），改 cookies 字典传参
+- continuation 增量丢消息（工具轮后新提问整条丢弃），改「最后一条 assistant 之后全保留」
+- 长消息分块预算被 system 挤成个位数 → 一字碎片，加 4096 最小预算 + 可读边界切分
+- responses 流式漏记用量
+- 401/403 时先续期再重试（此前直接抛错）
+
 ## [v2.6.11] — 2026-11-06
 
 ### 新增
