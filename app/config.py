@@ -12,7 +12,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from cryptography.fernet import Fernet, InvalidToken
+from .logging_setup import get_logger
+from .pure_crypto import Fernet, InvalidToken
+
+logger = get_logger("config")
 
 DEFAULT_API_KEYS = "sk-mimo"
 DEFAULT_ADMIN_PASSWORD = "admin"

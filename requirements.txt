@@ -1,6 +1,15 @@
+# MiMo2API 依赖
+#
+# 目标：最终做到「只靠 python3 运行」。进度：
+#   ✅ cryptography(C/Rust)  → 已用 app/pure_crypto.py（纯 Python Fernet）替换，可删除
+#   ⏳ pydantic v2(Rust内核)  → 计划换纯 Python 的 pydantic v1
+#   ⏳ fastapi/uvicorn/httpx/python-multipart(+传递依赖) → 计划内嵌到 libs/
+#
+# 现在直接跑仍需安装下面这些纯 Python 依赖；内嵌完成后此文件即可清空。
+
 fastapi==0.115.5
 uvicorn==0.32.1
 httpx==0.27.2
 pydantic>=2.10.3
 python-multipart==0.0.20
-cryptography>=42.0.0
+# cryptography>=42.0.0   # 已移除 → app/pure_crypto.py
