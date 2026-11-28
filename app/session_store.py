@@ -118,39 +118,75 @@ def get_or_create_session(
     """
     db = _load()
     key = f"account_{account_id}"
-    sessions = db.get(key, [])
-    current_fp = _fingerprint(messages)
+    with _LOCK:
+        sessions = db.get(key, [])
+        current_fp = _fingerprint(messages)
 
-    if not current_fp:
-        # 空消息 → 全新的会话
-        return _create_new(key, model, sessions, db)
+        if not current_fp:
+            # 空消息 → 全新的会话
+            return _create_new(key, model, sessions, db)
 
-    now = time.time()
+        now = time.time()
 
-    # 清理过期会话
-    sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
+        # 清理过期会话
+        sessions = [s for s in sessions if now - s.get('last_used', 0) < SESSION_TTL]
 
-    # 尝试匹配现有会话
-    for s in sessions:
-        if s.get('model') != model:
-            continue
-        if not s.get('fingerprint'):
-            continue
-
-        if _is_continuation(messages, s['fingerprint']):
-            # token 超限检查
-            if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
-                # 超限 → 清屏，跳出匹配创建新会话
+        # 尝试匹配现有会话
+        for s in sessions:
+            if s.get('model') != model:
+                continue
+            if not s.get('fingerprint'):
                 continue
 
-            # 复用会话：更新指纹和最后使用时间
-            s['fingerprint'] = current_fp
-            s['last_used'] = now
-            _save({**db, key: sessions})
-            return s['conversation_id'], False
+            if _is_continuation(messages, s['fingerprint']):
+                # token 超限检查
+                if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
+                    # 超限 → 清屏，跳出匹配创建新会话
+                    logger.info("[会话] conv=%s token 峰值 %d 超限(>%d)，强制新建会话",
+                                s['conversation_id'][:12], s.get('prompt_tokens', 0), TOKEN_THRESHOLD)
+                    continue
 
-    # 没有匹配的会话 → 创建新会话
-    return _create_new(key, model, sessions, db)
+                # 复用会话：更新指纹和最后使用时间
+                s['fingerprint'] = current_fp
+                s['last_used'] = now
+                _save({**db, key: sessions})
+                logger.info("[会话] account=%s 复用 conv=%s（指纹续接）", account_id, s['conversation_id'][:12])
+                return s['conversation_id'], False
+
+        # 没有匹配的会话 → 创建新会话
+        return _create_new(key, model, sessions, db)
+
+
+def find_session_across_accounts(messages: list, model: str = "mimo-v2.5-pro") -> tuple:
+    """跨账号按指纹识别已有会话（只读，不改存储）。
+
+    匹配逻辑与 get_or_create_session 一致（model 匹配 + 指纹续接 +
+    token 超限跳过 + TTL 过滤），用于在选定账号前先识别对话归属，
+    实现「对话→账号」粘性绑定。
+
+    Returns:
+        (account_id, conversation_id) 或 None
+    """
+    db = _load()
+    if not _fingerprint(messages):
+        return None
+    now = time.time()
+    for key, sessions in db.items():
+        if not key.startswith("account_"):
+            continue
+        account_id = key[len("account_"):]
+        for s in sessions or []:
+            if s.get('model') != model:
+                continue
+            if not s.get('fingerprint'):
+                continue
+            if now - s.get('last_used', 0) >= SESSION_TTL:
+                continue
+            if s.get('prompt_tokens', 0) > TOKEN_THRESHOLD:
+                continue
+            if _is_continuation(messages, s['fingerprint']):
+                return account_id, s.get('conversation_id')
+    return None
 
 
 def _create_new(key: str, model: str, sessions: list, db: dict) -> tuple:
@@ -168,28 +204,33 @@ def _create_new(key: str, model: str, sessions: list, db: dict) -> tuple:
         'last_used': now,
     })
 
-    # 限制每个账号的会话数
+    # 限制每个账号的会话数（淘汰最旧的）
+    dropped = 0
     if len(sessions) > MAX_SESSIONS_PER_ACCOUNT:
+        dropped = len(sessions) - MAX_SESSIONS_PER_ACCOUNT
         sessions = sessions[-MAX_SESSIONS_PER_ACCOUNT:]
 
     _save({**db, key: sessions})
+    logger.info("[会话] account=%s 新建 conv=%s model=%s（淘汰旧会话 %d 个）",
+                key[len("account_"):], conv_id[:12], model, dropped)
     return conv_id, True
 
 
 def update_fingerprint(account_id: str, conversation_id: str, messages: list) -> None:
     """首次响应后用真正的消息指纹更新会话。"""
-    db = _load()
-    key = f"account_{account_id}"
-    sessions = db.get(key, [])
-    fp = _fingerprint(messages)
-    if not fp:
-        return
-    for s in sessions:
-        if s['conversation_id'] == conversation_id:
-            if not s.get('fingerprint'):
-                s['fingerprint'] = fp
-            break
-    _save({**db, key: sessions})
+    with _LOCK:
+        db = _load()
+        key = f"account_{account_id}"
+        sessions = db.get(key, [])
+        fp = _fingerprint(messages)
+        if not fp:
+            return
+        for s in sessions:
+            if s['conversation_id'] == conversation_id:
+                if not s.get('fingerprint'):
+                    s['fingerprint'] = fp
+                break
+        _save({**db, key: sessions})
 
 
 def update_tokens(account_id: str, conversation_id: str, prompt_tokens: int) -> None:
@@ -201,15 +242,16 @@ def update_tokens(account_id: str, conversation_id: str, prompt_tokens: int) -> 
     """
     if not prompt_tokens:
         return
-    db = _load()
-    key = f"account_{account_id}"
-    sessions = db.get(key, [])
-    for s in sessions:
-        if s['conversation_id'] == conversation_id:
-            s['prompt_tokens'] = max(s.get('prompt_tokens', 0), prompt_tokens)
-            s['last_used'] = time.time()
-            break
-    _save({**db, key: sessions})
+    with _LOCK:
+        db = _load()
+        key = f"account_{account_id}"
+        sessions = db.get(key, [])
+        for s in sessions:
+            if s['conversation_id'] == conversation_id:
+                s['prompt_tokens'] = max(s.get('prompt_tokens', 0), prompt_tokens)
+                s['last_used'] = time.time()
+                break
+        _save({**db, key: sessions})
 
 
 def get_expired_sessions(account_id: str = None, ttl: int = SESSION_TTL) -> list:
@@ -246,8 +288,10 @@ def get_expired_sessions(account_id: str = None, ttl: int = SESSION_TTL) -> list
 
 def remove_session(account_id: str, conversation_id: str) -> None:
     """从存储中移除指定会话。"""
-    db = _load()
-    key = f"account_{account_id}"
-    sessions = db.get(key, [])
-    db[key] = [s for s in sessions if s.get("conversation_id") != conversation_id]
-    _save(db)
+    with _LOCK:
+        db = _load()
+        key = f"account_{account_id}"
+        sessions = db.get(key, [])
+        db[key] = [s for s in sessions if s.get("conversation_id") != conversation_id]
+        _save(db)
+        logger.info("[会话] 移除过期会话 conv=%s account=%s", conversation_id[:12], account_id)

@@ -265,6 +265,47 @@ class ConfigManager:
             self.account_idx += 1
             return account
 
+    def get_account_for_conversation(self, conv_id: str = None) -> Optional[MimoAccount]:
+        """【多账号绑定】对话→账号 粘性分配。
+
+        同一 conv 固定用同一账号；新对话绑到当前负载最低的账号。
+        效果：2账号2对话→1对1；3对话2账号→1账号2对话；3账号2对话→1账号闲置。
+        降低多对话并发时的限速风险。
+        """
+        with self.lock:
+            accounts = self.config.mimo_accounts
+            if not accounts:
+                return None
+            if conv_id and conv_id in self.conv_account_map:
+                uid = self.conv_account_map[conv_id]
+                for acc in accounts:
+                    if acc.user_id == uid:
+                        load = {a.user_id: sum(1 for v in self.conv_account_map.values() if v == a.user_id)
+                                for a in accounts}
+                        logger.info("[账号绑定] conv=%s → user_id=%s（复用绑定）各账号负载=%s",
+                                    conv_id[:12], uid, load)
+                        return acc
+                # 绑定的账号已移除 → 重新分配
+            # 新对话：绑到当前活跃对话数最少的账号
+            counts = {acc.user_id: 0 for acc in accounts}
+            for uid in self.conv_account_map.values():
+                if uid in counts:
+                    counts[uid] += 1
+            best = min(accounts, key=lambda a: counts.get(a.user_id, 0))
+            if conv_id:
+                self.conv_account_map[conv_id] = best.user_id
+            load = {uid: counts.get(uid, 0) for uid in counts}
+            logger.info("[账号绑定] conv=%s → user_id=%s（%s）各账号负载=%s",
+                        conv_id[:12] if conv_id else "(未定)", best.user_id,
+                        "新绑定" if conv_id else "预选(未绑定)", load)
+            return best
+
+    def bind_conversation(self, conv_id: str, user_id: str) -> None:
+        """显式绑定对话→账号（会话续接/新建后校正绑定）。"""
+        with self.lock:
+            if conv_id and user_id:
+                self.conv_account_map[conv_id] = user_id
+
     def update_config(self, new_config: dict):
         """局部更新。敏感字段传入 *** / enc: / 空 时保留原值；未传入的键也保留。"""
         with self.lock:
@@ -282,6 +323,11 @@ class ConfigManager:
                             fields["service_token"] = prev.service_token
                         if ph in ("***", "", None) or (isinstance(ph, str) and ph.startswith(ENC_PREFIX)):
                             fields["xiaomichatbot_ph"] = prev.xiaomichatbot_ph
+                        # 续期凭证未随表单回传时保留，避免被误清空（pass_token/c_user_id）
+                        for k in ("pass_token", "c_user_id"):
+                            v = fields.get(k)
+                            if v in ("***", "", None) or (isinstance(v, str) and v.startswith(ENC_PREFIX)):
+                                fields[k] = getattr(prev, k)
                     accounts.append(MimoAccount(**fields))
             else:
                 accounts = self.config.mimo_accounts
@@ -297,6 +343,9 @@ class ConfigManager:
                 models=new_config.get("models", self.config.models),
                 tools_passthrough=new_config.get("tools_passthrough", self.config.tools_passthrough),
                 compression_mode=new_config.get("compression_mode", self.config.compression_mode),
+                summary_api_url=new_config.get("summary_api_url", self.config.summary_api_url),
+                summary_model=new_config.get("summary_model", self.config.summary_model),
+                summary_api_key=new_config.get("summary_api_key", self.config.summary_api_key) if new_config.get("summary_api_key", "") not in ("", "***") else self.config.summary_api_key,
             )
             self.save()
 
