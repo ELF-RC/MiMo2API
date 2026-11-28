@@ -2,12 +2,17 @@
 
 import json
 import os
+import time
 import uuid
 import httpx
 import asyncio
 import traceback
 from typing import Optional, Tuple, AsyncIterator
-from .config import MimoAccount
+from .config import MimoAccount, config_manager
+from .logging_setup import get_logger, trunc
+from .token_manager import refresh_account, is_expired
+
+logger = get_logger("mimo_client")
 
 # ─── 重试配置 ─────────────────────────────────────────────
 MAX_RETRIES = 3
@@ -20,18 +25,29 @@ THINK_CLOSE = "</think>"
 
 
 async def stream_chat(client, query, thinking, model, multi_medias=None,
-                      conversation_id=None, reasoning_effort=None):
-    """stream_api 的兼容层：把 v3 的 reasoning 增量折成 <think> 标签。
+                      conversation_id=None, reasoning_effort=None,
+                      stop_on_tool_calls=None):
+    """stream_api 的兼容层：把 v3 的 reasoning 增量折成 </think> 标签。
 
     routes / anthropic_routes 各端点仍按标签解析思考块，这里只做协议形状转换，
     正文、usage、citations 原样透传。
+
+    stop_on_tool_calls: 工具名集合。上游原生 toolCalls 命中其中任一名字时，
+    产出该事件后立即结束生成器（关闭上游 SSE），避免上游继续自执行工具并
+    把「工具调用失败，请重新判断」注入上下文。
     """
     in_think = False
+    stopped_on_tool = False
     async for item in client.stream_api(
         query, thinking, model, multi_medias,
         conversation_id=conversation_id, reasoning_effort=reasoning_effort,
+        stop_on_tool_calls=stop_on_tool_calls,
     ):
         kind = item.get("type")
+        if kind == "tool_calls":
+            stopped_on_tool = True
+            yield item
+            continue
         if kind == "reasoning":
             piece = item.get("content") or ""
             if not piece:
@@ -51,7 +67,7 @@ async def stream_chat(client, query, thinking, model, multi_medias=None,
             yield {"type": "text", "content": piece}
             continue
         yield item
-    if in_think:
+    if in_think and not stopped_on_tool:
         yield {"type": "text", "content": THINK_CLOSE}
 
 
@@ -135,6 +151,16 @@ class FastchatSplitter:
         return text.replace(cls._OPEN, "").replace(cls._CLOSE, "").replace("\x00", "")
 
 
+
+
+async def _refresh_account(account) -> bool:
+    """用 pass_token 续期 serviceToken 并落盘。"""
+    try:
+        return await refresh_account(account, config_manager)
+    except Exception as e:
+        logger.error("[Auth] 续期异常: %s", e)
+        return False
+
 class MimoClient:
     """Mimo API客户端"""
 
@@ -205,29 +231,38 @@ class MimoClient:
             body["isEditedQuery"] = False
         return body
 
-    async def call_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict]:
-        """调用Mimo API（非流式），带重试"""
+    async def call_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict, list, list]:
+        """调用Mimo API（非流式），带重试。
+
+        返回 (content, think_content, usage, citations, native_tool_calls)。
+        """
         last_error = None
         for attempt in range(MAX_RETRIES):
             try:
                 return await self._call_api_once(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort)
             except MimoApiError as e:
                 last_error = e
-                if e.status_code in (401, 403, 404):
+                if e.status_code == 404:
+                    raise
+                if e.status_code in (401, 403):
+                    # 会话过期 → 用 pass_token 续期 serviceToken 后重试
+                    logger.warning("[Auth] %s，尝试续期 serviceToken...", e.status_code)
+                    if await _refresh_account(self.account):
+                        continue
                     raise
                 if attempt < MAX_RETRIES - 1:
                     delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
-                    print(f"[Retry] {attempt+1}/{MAX_RETRIES} failed ({e.status_code}), retry in {delay}s...")
+                    logger.warning("[Retry] %d/%d failed (HTTP %s), retry in %ss...", attempt+1, MAX_RETRIES, e.status_code, delay)
                     await asyncio.sleep(delay)
             except Exception as e:
                 last_error = e
                 if attempt < MAX_RETRIES - 1:
                     delay = min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY)
-                    print(f"[Retry] {attempt+1}/{MAX_RETRIES} failed ({e}), retry in {delay}s...")
+                    logger.exception("[Retry] %d/%d failed (%s), retry in %ss...", attempt+1, MAX_RETRIES, e, delay)
                     await asyncio.sleep(delay)
         raise last_error
 
-    async def _call_api_once(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict]:
+    async def _call_api_once(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> Tuple[str, str, dict, list, list]:
         """
         调用Mimo API（非流式）单次执行
 
@@ -235,10 +270,17 @@ class MimoClient:
             conversation_id: 复用现有 MiMo 会话 ID（None=新建）
 
         Returns:
-            (content, think_content, usage)
+            (content, think_content, usage, citations, native_tool_calls)
+            native_tool_calls 为上游原生 toolCalls（v2.6 模型可能直接下发），
+            由路由层决定转交客户端还是本端执行。
         """
         fastchat = _use_fastchat(model)
         body = self._create_request_body(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort=reasoning_effort, fastchat=fastchat)
+        t0 = time.monotonic()
+        logger.info("[上游] 非流式调用 MiMo model=%s conv=%s query=%d字 thinking=%s "
+                    "medias=%d reasoning=%s fastchat=%s",
+                    model, (conversation_id or "(新)")[:12], len(query or ""), thinking,
+                    len(multi_medias or []), reasoning_effort, fastchat)
 
         async with httpx.AsyncClient(timeout=self.TIMEOUT) as client:
             response = await client.post(
@@ -250,11 +292,14 @@ class MimoClient:
             )
 
             if response.status_code != 200:
+                logger.error("[上游] 非流式 HTTP %s 耗时=%.1fs 响应=%s",
+                             response.status_code, time.monotonic() - t0, trunc(response.text, 300))
                 raise MimoApiError(response.status_code, response.text)
 
             content_parts = []
             think_parts = []
             citations = []
+            native_tool_calls = []
             usage = {"promptTokens": 0, "completionTokens": 0}
             splitter = FastchatSplitter() if fastchat else None
 
@@ -266,8 +311,13 @@ class MimoClient:
                         for mode, text in self._fastchat_message(payload, splitter):
                             (think_parts if mode == "reasoning" else content_parts).append(text)
                     else:
+                        # 上游工具执行回执：不是正文，忽略
+                        if payload.get("messageType") == "tool":
+                            continue
                         think_parts.append(payload.get("reasoningContent") or "")
                         content_parts.append(payload.get("content") or "")
+                        if payload.get("toolCalls"):
+                            native_tool_calls.extend(payload["toolCalls"])
                 elif event in ("search", "web_search"):
                     citations = self._search_results(payload) or citations
                 elif isinstance(payload, dict) and "promptTokens" in payload:
@@ -288,7 +338,12 @@ class MimoClient:
             if not think_content:
                 full_content, think_content = self._parse_think_tags(full_content)
 
-            return full_content, think_content, usage, citations
+            logger.info("[上游] 非流式完成 耗时=%.1fs content=%d字 think=%d字 citations=%d "
+                        "native_tool_calls=%d usage(p/c)=%s/%s",
+                        time.monotonic() - t0, len(full_content), len(think_content),
+                        len(citations), len(native_tool_calls),
+                        usage.get("promptTokens", 0), usage.get("completionTokens", 0))
+            return full_content, think_content, usage, citations, native_tool_calls
 
     @staticmethod
     def _fastchat_message(payload: dict, splitter: "FastchatSplitter"):
@@ -359,18 +414,32 @@ class MimoClient:
             yield (event or "message"), payload
             event = None
 
-    async def stream_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None) -> AsyncIterator[dict]:
+    async def stream_api(self, query: str, thinking: bool = False, model: str = "mimo-v2.5-pro", multi_medias: list = None, attachments: list = None, conversation_id: str = None, reasoning_effort: str = None, stop_on_tool_calls: set = None) -> AsyncIterator[dict]:
         """
         调用Mimo API（流式，v3 协议）
 
         Yields:
             {"type":"text","content":...}      正文增量
             {"type":"reasoning","content":...} 思考增量（上游 reasoningContent）
+            {"type":"tool_calls","data":[...]} 上游原生 toolCalls（v2.6）
+            {"type":"tool_results","data":[...]} 上游自执行工具回执（调用方忽略）
             {"type":"usage", ...}              用量
             {"type":"citations","data":[...]}  搜索结果（webSearch 开启时）
+
+        stop_on_tool_calls: 原生 toolCalls 命中集合中的工具名时，产出事件后
+        立即 return，关闭上游 SSE，阻止上游继续执行未知工具并注入失败回执。
         """
         fastchat = _use_fastchat(model)
         body = self._create_request_body(query, thinking, model, multi_medias, attachments, conversation_id, reasoning_effort=reasoning_effort, fastchat=fastchat)
+        t0 = time.monotonic()
+        logger.info("[上游] 流式调用 MiMo model=%s conv=%s query=%d字 thinking=%s "
+                    "medias=%d reasoning=%s fastchat=%s",
+                    model, (conversation_id or "(新)")[:12], len(query or ""), thinking,
+                    len(multi_medias or []), reasoning_effort, fastchat)
+
+        # 主动续期：serviceToken 临近过期就先换新，避免流式中途 401
+        if is_expired(self.account):
+            await _refresh_account(self.account)
 
         async with httpx.AsyncClient(timeout=self.TIMEOUT) as client:
             async with client.stream(
@@ -383,29 +452,64 @@ class MimoClient:
             ) as response:
                 if response.status_code != 200:
                     error_body = await response.aread()
+                    logger.error("[上游] 流式 HTTP %s 耗时=%.1fs 响应=%s",
+                                 response.status_code, time.monotonic() - t0,
+                                 trunc(error_body.decode(errors="replace"), 300))
                     raise MimoApiError(response.status_code, error_body.decode(errors="replace"))
 
                 splitter = FastchatSplitter() if fastchat else None
+                text_chars = 0
+                think_chars = 0
+                usage_info = None
 
                 async for event, payload in self._iter_events(response):
                     if event == "error":
+                        logger.error("[上游] 流式 event:error 耗时=%.1fs payload=%s",
+                                     time.monotonic() - t0, trunc(json.dumps(payload, ensure_ascii=False), 300))
                         raise MimoApiError(502, json.dumps(payload, ensure_ascii=False))
                     if event == "message" and isinstance(payload, dict):
                         if fastchat:
                             for mode, text in self._fastchat_message(payload, splitter):
+                                if mode == "reasoning":
+                                    think_chars += len(text)
+                                else:
+                                    text_chars += len(text)
                                 yield {"type": mode, "content": text}
                         else:
+                            # messageType=tool：上游自己执行工具后的结果（内置 webSearch 等，
+                            # 或对客户端工具的失败回执）。不能当正文，单独产出交给路由层忽略。
+                            if payload.get("messageType") == "tool":
+                                yield {"type": "tool_results",
+                                       "data": payload.get("responses") or []}
+                                continue
                             reasoning = payload.get("reasoningContent")
                             if reasoning:
+                                think_chars += len(reasoning)
                                 yield {"type": "reasoning", "content": reasoning}
                             text = payload.get("content")
                             if text:
+                                text_chars += len(text)
                                 yield {"type": "text", "content": text}
+                            # 上游原生 toolCalls（v2.6 模型按 OpenAI 协议直接下发）：
+                            # 上游随后会自行执行并回 messageType=tool；客户端工具必须
+                            # 由调用方拦截并转交客户端，否则只会看到失败回执。
+                            native_calls = payload.get("toolCalls")
+                            if native_calls:
+                                yield {"type": "tool_calls", "data": native_calls}
+                                if stop_on_tool_calls:
+                                    names = {c.get("name") for c in native_calls
+                                             if isinstance(c, dict)}
+                                    if names & stop_on_tool_calls:
+                                        return
                     elif event in ("search", "web_search"):
                         results = self._search_results(payload)
                         if results:
                             yield {"type": "citations", "data": results}
                     elif isinstance(payload, dict) and "promptTokens" in payload:
+                        usage_info = {
+                            "promptTokens": payload.get("promptTokens", 0),
+                            "completionTokens": payload.get("completionTokens", 0),
+                        }
                         yield {"type": "usage", "promptTokens": payload.get("promptTokens", 0),
                                "completionTokens": payload.get("completionTokens", 0),
                                "totalTokens": payload.get("totalTokens", 0),
@@ -413,7 +517,16 @@ class MimoClient:
 
                 if fastchat:
                     for mode, text in self._fastchat_flush(splitter):
+                        if mode == "reasoning":
+                            think_chars += len(text)
+                        else:
+                            text_chars += len(text)
                         yield {"type": mode, "content": text}
+
+                logger.info("[上游] 流式完成 耗时=%.1fs text=%d字 think=%d字 usage(p/c)=%s/%s",
+                            time.monotonic() - t0, text_chars, think_chars,
+                            (usage_info or {}).get("promptTokens", 0),
+                            (usage_info or {}).get("completionTokens", 0))
 
     @staticmethod
     def _parse_think_tags(text: str) -> Tuple[str, str]:
@@ -459,8 +572,8 @@ class MimoClient:
                 if resp.status_code == 200:
                     data = resp.json()
                     return data.get("code") == 0
-                print(f"[Cleanup] MiMo delete failed: HTTP {resp.status_code}")
+                logger.warning("[Cleanup] MiMo delete failed: HTTP %s", resp.status_code)
                 return False
         except Exception as e:
-            print(f"[Cleanup] MiMo delete error: {e}")
+            logger.warning("[Cleanup] MiMo delete error: %s", e)
             return False
