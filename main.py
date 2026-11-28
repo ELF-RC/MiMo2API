@@ -127,17 +127,18 @@ async def _openai_generic_exc(request: Request, exc):
     return _openai_error(500, f"internal error: {exc}", "server_error")
 
 def _cleanup_old_sessions():
-    """后台清理过期会话，每个删除间隔 10 秒。"""
+    """后台清理过期会话，每个删除间隔带随机抖动（拟人化，避免机器式批量删除）。"""
     import time, asyncio
     async def _run():
         try:
             from app.session_store import get_expired_sessions, remove_session
             from app.mimo_client import MimoClient
             from app.config import config_manager
+            from app.humanize import cleanup_gap, is_cooling
             expired = get_expired_sessions()
             if not expired:
                 return
-            logger.info("[Cleanup] Found %d expired sessions, deleting with 10s delay...", len(expired))
+            logger.info("[Cleanup] Found %d expired sessions, deleting with human-like delays...", len(expired))
             by_account = {}
             for account_label, conv_id, model, days_ago in expired:
                 by_account.setdefault(account_label, []).append((conv_id, days_ago))
@@ -150,6 +151,9 @@ def _cleanup_old_sessions():
                         break
                 if not acc:
                     continue
+                if is_cooling(acc):
+                    logger.warning("[Cleanup] account=%s 处于风控冷却期，跳过删除", account_label)
+                    continue
                 client = MimoClient(acc)
                 for conv_id, days_ago in conv_items:
                     try:
@@ -159,7 +163,7 @@ def _cleanup_old_sessions():
                             logger.info("[Cleanup] Deleted: %s... (%sd old)", conv_id[:12], days_ago)
                     except Exception:
                         pass
-                    time.sleep(10)
+                    time.sleep(cleanup_gap())
             logger.info("[Cleanup] Done: %d/%d", deleted, len(expired))
         except Exception as e:
             logger.error("[Cleanup] Failed: %s", e)

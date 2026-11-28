@@ -261,7 +261,12 @@ class ConfigManager:
         with self.lock:
             if not self.config.mimo_accounts:
                 return None
-            account = self.config.mimo_accounts[self.account_idx % len(self.config.mimo_accounts)]
+            from . import humanize as _humanize
+            # 优先用未处于风控冷却期的账号（冷却账号 fail fast 只会报错）
+            accounts = ([a for a in self.config.mimo_accounts
+                         if not _humanize.is_cooling(a)]
+                        or self.config.mimo_accounts)
+            account = accounts[self.account_idx % len(accounts)]
             self.account_idx += 1
             return account
 
@@ -276,22 +281,25 @@ class ConfigManager:
             accounts = self.config.mimo_accounts
             if not accounts:
                 return None
+            from . import humanize as _humanize
+            # 风控冷却中的账号只在「全部冷却」时兜底使用（fail fast 给出明确提示）
+            ready = [a for a in accounts if not _humanize.is_cooling(a)] or accounts
             if conv_id and conv_id in self.conv_account_map:
                 uid = self.conv_account_map[conv_id]
-                for acc in accounts:
+                for acc in ready:
                     if acc.user_id == uid:
                         load = {a.user_id: sum(1 for v in self.conv_account_map.values() if v == a.user_id)
-                                for a in accounts}
+                                for a in ready}
                         logger.info("[账号绑定] conv=%s → user_id=%s（复用绑定）各账号负载=%s",
                                     conv_id[:12], uid, load)
                         return acc
                 # 绑定的账号已移除 → 重新分配
             # 新对话：绑到当前活跃对话数最少的账号
-            counts = {acc.user_id: 0 for acc in accounts}
+            counts = {acc.user_id: 0 for acc in ready}
             for uid in self.conv_account_map.values():
                 if uid in counts:
                     counts[uid] += 1
-            best = min(accounts, key=lambda a: counts.get(a.user_id, 0))
+            best = min(ready, key=lambda a: counts.get(a.user_id, 0))
             if conv_id:
                 self.conv_account_map[conv_id] = best.user_id
             load = {uid: counts.get(uid, 0) for uid in counts}

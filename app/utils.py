@@ -11,6 +11,7 @@ import httpx
 from typing import Optional, List, Tuple, Dict, Any
 from .config import MimoAccount
 from .logging_setup import get_logger
+from .humanize import browser_headers, proxies_arg
 
 logger = get_logger("utils")
 
@@ -200,14 +201,9 @@ async def upload_text_file_to_mimo(
     # 与 upload_media_to_mimo 一致：用 cookies 字典（此前误用未定义的 cookies 导致 NameError，
     # 文本文件上传永远静默失败）
     cookies = {"serviceToken": account.service_token, "userId": account.user_id, "xiaomichatbot_ph": ph}
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Referer": "https://aistudio.xiaomimimo.com/",
-        "Origin": "https://aistudio.xiaomimimo.com"
-    }
+    headers = browser_headers(account)
 
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=60, proxies=proxies_arg()) as client:
         try:
             info_res = await client.post(
                 f"https://aistudio.xiaomimimo.com/open-apis/resource/genUploadInfo?xiaomichatbot_ph={ph}",
@@ -246,12 +242,7 @@ async def upload_text_file_to_mimo(
                         "https://aistudio.xiaomimimo.com/open-apis/resource/parse",
                         params=parse_params,
                         json={},
-                        headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                            "Referer": "https://aistudio.xiaomimimo.com/",
-                            "Origin": "https://aistudio.xiaomimimo.com"
-                        },
+                        headers=headers,
                         cookies=cookies
                     )
                     data = resp.json()
@@ -316,14 +307,9 @@ async def upload_media_to_mimo(
     ph = account.xiaomichatbot_ph
     cookies = {"serviceToken": account.service_token, "userId": account.user_id, "xiaomichatbot_ph": ph}
     logger.info("[上传] 媒体文件 name=%s size=%d字 mime=%s", file_name, len(binary_data), mime_type)
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Referer": "https://aistudio.xiaomimimo.com/",
-        "Origin": "https://aistudio.xiaomimimo.com"
-    }
+    headers = browser_headers(account)
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, proxies=proxies_arg()) as client:
         try:
             info_res = await client.post(
                 "https://aistudio.xiaomimimo.com/open-apis/resource/genUploadInfo",
@@ -363,12 +349,7 @@ async def upload_media_to_mimo(
                         "https://aistudio.xiaomimimo.com/open-apis/resource/parse",
                         params=parse_params,
                         json={},
-                        headers={
-                            "Content-Type": "application/json",
-                            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                            "Referer": "https://aistudio.xiaomimimo.com/",
-                            "Origin": "https://aistudio.xiaomimimo.com"
-                        },
+                        headers=headers,
                         cookies=cookies
                     )
                     data = resp.json()

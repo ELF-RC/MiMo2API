@@ -22,6 +22,9 @@ from .models import (
 )
 from .config import config_manager, MimoAccount
 from .mimo_client import MimoClient, MimoApiError, stream_chat
+from .humanize import (browser_headers as _browser_headers, cleanup_gap as _cleanup_gap,
+                       poll_gap as _poll_gap, guard as _risk_guard, is_cooling as _is_cooling,
+                       RiskControlError)
 from .utils import (parse_curl, build_query_from_messages, build_chunked_queries,
                     extract_medias_from_messages, upload_media_to_mimo,
                     upload_text_file_to_mimo, claim_delivered, release_delivered,
@@ -340,8 +343,9 @@ def _latest_series(names: list) -> list:
 async def _do_discover() -> list:
     global _models_cache, _MODELS_META
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get(MODELS_CONFIG_URL, headers={"User-Agent": "Mozilla/5.0"})
+        from .humanize import proxies_arg as _proxies_arg
+        async with httpx.AsyncClient(timeout=10, proxies=_proxies_arg()) as client:
+            r = await client.get(MODELS_CONFIG_URL, headers=_browser_headers(None))
             if r.status_code != 200:
                 logger.warning("[模型发现] config端点返回 %s", r.status_code)
                 async with _models_lock:
@@ -828,7 +832,7 @@ async def chat_completions(
             query = chunks[-1]
             for warmup_query in chunks[:-1]:
                 try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id, internal=True)
                     logger.info("[QueryGuard] Sent warmup chunk (%d chars) to conv %s", len(warmup_query), conv_id[:8])
                 except Exception as e:
                     logger.error("[QueryGuard] Warmup chunk failed: %s", e)
@@ -853,7 +857,7 @@ async def chat_completions(
             query = chunks[-1]
             for warmup_query in chunks[:-1]:
                 try:
-                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                    await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id, internal=True)
                 except Exception as e:
                     logger.error("[QueryGuard] Warmup chunk failed: %s", e)
             needs_compression = False  # 已裁剪，不需要流式压缩
@@ -892,7 +896,7 @@ async def chat_completions(
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id, internal=True)
             except Exception as e:
                 logger.error("[QueryGuard] Warmup chunk failed: %s", e)
     if pending_note and query:
@@ -1009,6 +1013,12 @@ async def chat_completions(
                 content=full_content, finish_reason="stop", usage=usage
             )
 
+    except RiskControlError as e:
+        release_delivered(conv_id, claimed_fps)
+        logger.warning("[风控] chat.completions 非流式被熔断: %s", e)
+        raise HTTPException(status_code=e.status_code or 403, detail={"error": {
+            "message": str(e), "type": "risk_control", "code": "risk_control",
+        }})
     except MimoApiError as e:
         release_delivered(conv_id, claimed_fps)
         logger.error("[上游错误] chat.completions 非流式 MiMo HTTP %s: %s",
@@ -1077,7 +1087,7 @@ async def _stream_response(
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
+                await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id, internal=True)
             except Exception as e:
                 logger.error("[QueryGuard] Warmup chunk failed: %s", e)
         yield _build_chunk(msg_id, model, created=created_t, content="处理完成，正在生成回复...")
@@ -1380,6 +1390,14 @@ async def _stream_response(
         if include_usage and last_usage:
             yield _usage_only_chunk(msg_id, model, created_t, last_usage)
         yield "data: [DONE]\n\n"
+    except RiskControlError as e:
+        logger.warning("[风控] chat(流式) 被熔断: %s", e)
+        error_data = {"error": {"message": str(e), "type": "risk_control",
+                                "code": e.status_code or 403}}
+        yield f"data: {json.dumps(error_data)}\n\n"
+        if include_usage and last_usage:
+            yield _usage_only_chunk(msg_id, model, created_t, last_usage)
+        yield "data: [DONE]\n\n"
     except MimoApiError as e:
         logger.error("[上游错误] chat(流式) MiMo HTTP %s: %s", e.status_code, trunc(e.response_body, 300))
         error_data = {"error": {"message": f"MiMo API {e.status_code}: {e.response_body[:200]}",
@@ -1426,11 +1444,12 @@ def _generate_style(speed: float, style_hint: str = "") -> str:
 
 
 async def _get_tts_account():
-    """获取有 TTS 凭证的账号。"""
+    """获取有 TTS 凭证的账号（优先未处于风控冷却期的）。"""
     accounts = config_manager.config.mimo_accounts
     if not accounts:
         raise HTTPException(status_code=503, detail={"error": {"message": "no mimo accounts configured"}})
-    for a in accounts:
+    ready = [a for a in accounts if not _is_cooling(a)] or accounts
+    for a in ready:
         if a.xiaomichatbot_ph and a.service_token and a.user_id:
             return a
     raise HTTPException(status_code=503, detail={"error": {"message": "no account with complete TTS credentials"}})
@@ -1464,10 +1483,11 @@ async def _tts_generate(
         audio_config = {"format": "wav", "voice": mimo_voice}
 
     ph = acct.xiaomichatbot_ph
+    _risk_guard.check(acct)  # 风控冷却期内不打上游
     conversation_id = uuid.uuid4().hex[:32]
     msg_id = uuid.uuid4().hex[:32]
     cookies = {"serviceToken": acct.service_token, "userId": acct.user_id, "xiaomichatbot_ph": ph}
-    base_headers = {"Content-Type": "application/json"}
+    base_headers = _browser_headers(acct)
 
     async with httpx.AsyncClient(timeout=300) as client:
         sr = await client.post(
@@ -1506,7 +1526,7 @@ async def _tts_generate(
         task_id = rdata["data"]["taskId"]
 
         for _ in range(180):
-            await asyncio.sleep(1)
+            await asyncio.sleep(await _poll_gap())
             sr = await client.get(
                 f"{TT_API_BASE}/open-apis/tts/generateStatus",
                 params={"xiaomichatbot_ph": ph, "taskId": task_id},
@@ -1556,7 +1576,12 @@ async def tts_speech(
     style_hint = body.get("style", "")
 
     acct = await _get_tts_account()
-    audio_bytes = await _tts_generate(model, text, voice_name, style_hint, speed, acct)
+    try:
+        audio_bytes = await _tts_generate(model, text, voice_name, style_hint, speed, acct)
+    except RiskControlError as e:
+        raise HTTPException(status_code=e.status_code or 403, detail={"error": {
+            "message": str(e), "type": "risk_control", "code": "risk_control",
+        }})
 
     content_type = "audio/wav"
     if resp_format in ("wav",):
@@ -1606,10 +1631,11 @@ async def _asr_upload_audio(audio_bytes: bytes, filename: str, acct) -> str:
 async def _asr_recognize(audio_url: str, language: str, acct) -> str:
     """调用 MiMo ASR 识别，返回识别文本。"""
     ph = acct.xiaomichatbot_ph
+    _risk_guard.check(acct)  # 风控冷却期内不打上游
     conversation_id = uuid.uuid4().hex[:32]
     msg_id = uuid.uuid4().hex[:32]
     cookies = {"serviceToken": acct.service_token, "userId": acct.user_id, "xiaomichatbot_ph": ph}
-    base_headers = {"Content-Type": "application/json"}
+    base_headers = _browser_headers(acct)
 
     async with httpx.AsyncClient(timeout=120) as client:
         # 先创建对话
@@ -1644,7 +1670,7 @@ async def _asr_recognize(audio_url: str, language: str, acct) -> str:
         task_id = rdata["data"]["taskId"]
 
         for _ in range(60):
-            await asyncio.sleep(1)
+            await asyncio.sleep(await _poll_gap())
             sr = await client.get(
                 f"{TT_API_BASE}/open-apis/asr/recognizeStatus",
                 params={"xiaomichatbot_ph": ph, "taskId": task_id},
@@ -1698,8 +1724,13 @@ async def asr_transcriptions(
     response_format = form.get("response_format", "json")
 
     acct = await _get_tts_account()
-    audio_url = await _asr_upload_audio(audio_bytes, filename, acct)
-    text = await _asr_recognize(audio_url, language, acct)
+    try:
+        audio_url = await _asr_upload_audio(audio_bytes, filename, acct)
+        text = await _asr_recognize(audio_url, language, acct)
+    except RiskControlError as e:
+        raise HTTPException(status_code=e.status_code or 403, detail={"error": {
+            "message": str(e), "type": "risk_control", "code": "risk_control",
+        }})
 
     if response_format == "text":
         return Response(content=text, media_type="text/plain")
@@ -1789,7 +1820,7 @@ async def import_curl(request: Request, username: str = Depends(verify_admin)):
 async def _probe_account(client) -> str:
     """无残留探活：临时会话发一条最小消息，成功后立刻删掉该会话。"""
     probe_conv = uuid.uuid4().hex[:32]
-    content, _, _, _, _ = await client.call_api("hi", False, conversation_id=probe_conv)
+    content, _, _, _, _ = await client.call_api("hi", False, conversation_id=probe_conv, internal=True)
     try:
         await client.delete_conversations([probe_conv])
     except Exception:
@@ -1826,10 +1857,13 @@ async def _validate_and_save(service_token: str, user_id: str, xiaomichatbot_ph:
                 login_time=now, is_valid=True,
             ))
         config_manager.save()
+        _risk_guard.clear(account)  # 验证通过 → 解除风控冷却
         logger.info("[账号] %s 导入凭证成功 user_id=%s", "更新" if existing else "新增", user_id)
         return {"ok": True, "user_id": user_id, "response": content[:100]}
 
-    except MimoApiError as e:
+    except RiskControlError as e:
+        logger.warning("[风控] 账号验证被熔断 user_id=%s: %s", user_id, e)
+        return {"ok": False, "error": str(e)}
         logger.warning("[账号] 验证失败 user_id=%s (HTTP %s): %s", user_id, e.status_code, e.response_body[:100])
         return {"ok": False, "error": f"验证失败 (HTTP {e.status_code}): {e.response_body[:100]}"}
     except Exception as e:
@@ -1862,7 +1896,13 @@ async def test_account(idx: int, username: str = Depends(verify_admin)):
         acc.is_valid = True
         acc.last_test = _dt.now().strftime("%m-%d %H:%M")
         config_manager.save()
+        _risk_guard.clear(acc)  # 测试通过 → 解除风控冷却
         return {"ok": True, "response": content[:200]}
+    except RiskControlError as e:
+        acc.is_valid = False
+        acc.last_test = _dt.now().strftime("%m-%d %H:%M")
+        config_manager.save()
+        return {"ok": False, "error": str(e)}
     except MimoApiError as e:
         acc.is_valid = False
         acc.last_test = _dt.now().strftime("%m-%d %H:%M")
@@ -1909,7 +1949,7 @@ async def test_account_endpoint(request: TestAccountRequest, username: str = Dep
             xiaomichatbot_ph=request.xiaomichatbot_ph
         )
         client = MimoClient(account)
-        content, _, _, _, _ = await client.call_api("hi", False)
+        content, _, _, _, _ = await client.call_api("hi", False, internal=True)
         return {"success": True, "response": content}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -1954,6 +1994,9 @@ async def manual_cleanup(username: str = Depends(verify_admin)):
                     break
             if not acc:
                 continue
+            if _is_cooling(acc):
+                logger.warning("[Cleanup] account=%s 处于风控冷却期，跳过删除", account_label)
+                continue
 
             client = MimoClient(acc)
             for conv_id in conv_ids:
@@ -1961,6 +2004,8 @@ async def manual_cleanup(username: str = Depends(verify_admin)):
                     _remove_session(account_label, conv_id)
                     deleted += 1
                     logger.info("[Cleanup] Deleted: %s...", conv_id[:12])
+                # 拟人化：相邻删除间随机停顿，避免机器式批量删除
+                await asyncio.sleep(_cleanup_gap())
 
         logger.info("[Cleanup] Done: %d/%d deleted", deleted, len(expired))
         return {"ok": True, "msg": f"清理完成: {deleted}/{len(expired)}", "deleted": deleted}
@@ -2492,6 +2537,13 @@ async def _do_response_chat(body: dict, account) -> tuple:
     try:
         content, think_content, usage, citations, native_tool_calls = await client.call_api(
             query, thinking, effective_model, multi_medias
+        )
+    except RiskControlError as e:
+        logger.warning("[风控] responses 非流式被熔断: %s", e)
+        raise HTTPException(
+            status_code=e.status_code or 403,
+            detail={"error": {"message": str(e), "type": "risk_control",
+                              "code": "risk_control"}}
         )
     except MimoApiError as e:
         logger.error("[上游错误] responses 非流式 MiMo HTTP %s: %s",
@@ -3196,6 +3248,12 @@ async def _stream_response_events(body: dict, account):
             completed_payload["status"] = "completed"
         yield {"type": "response.completed", "response": completed_payload}
 
+    except RiskControlError as e:
+        logger.warning("[风控] responses(流式) 被熔断: %s", e)
+        failed_payload = dict(init_payload)
+        failed_payload["status"] = "failed"
+        failed_payload["error"] = {"message": str(e), "type": "risk_control"}
+        yield {"type": "response.failed", "response": failed_payload}
     except MimoApiError as e:
         logger.error("[上游错误] responses(流式) MiMo HTTP %s: %s", e.status_code, trunc(e.response_body, 300))
         failed_payload = dict(init_payload)

@@ -22,6 +22,7 @@ from typing import Optional
 import httpx
 
 from .logging_setup import get_logger
+from .humanize import browser_headers, refresh_ok, refresh_delay, refresh_done
 
 logger = get_logger("token_manager")
 
@@ -35,11 +36,12 @@ REFRESH_SID = os.getenv("MIMO_REFRESH_SID", "mimo_ai_studio")
 # 提前多久刷新（秒）：默认 serviceToken 用了 20h 就主动换新，留足余量。
 REFRESH_BEFORE_SEC = int(os.getenv("MIMO_REFRESH_BEFORE_SEC", str(20 * 3600)))
 
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36",
-    "Referer": "https://aistudio.xiaomimimo.com/",
-    "Origin": "https://aistudio.xiaomimimo.com",
-}
+
+def _headers() -> dict:
+    """续期请求头：浏览器同款指纹；GET 请求不带 Content-Type。"""
+    h = browser_headers(None)
+    h.pop("Content-Type", None)
+    return h
 
 
 def _now() -> int:
@@ -98,10 +100,16 @@ async def refresh_account(account, config_manager=None) -> bool:
     """用 pass_token 续期 serviceToken。成功返回 True 并原地更新 account。
 
     account 需有：pass_token / c_user_id / user_id / xiaomichatbot_ph / service_token。
+
+    拟人化：续期带冷却（防 401 风暴反复重放 serviceLogin）+ 请求前随机停顿。
     """
     pass_token = getattr(account, "pass_token", "") or ""
     if not pass_token:
         logger.warning("[TokenRefresh] 无 pass_token，无法自动续期；请补填长期续期凭证")
+        return False
+
+    if not refresh_ok(account):
+        logger.warning("[TokenRefresh] 续期冷却中，跳过本次续期（防 401 风暴）")
         return False
 
     cookies = {
@@ -114,15 +122,16 @@ async def refresh_account(account, config_manager=None) -> bool:
 
     params = {"sid": REFRESH_SID, "_json": "true"}
     try:
+        await refresh_delay()
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             resp = await client.get(
-                REFRESH_URL, params=params, headers=_HEADERS, cookies=cookies
+                REFRESH_URL, params=params, headers=_headers(), cookies=cookies
             )
             # serviceLogin 可能 302 跳到 location 再种 serviceToken
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location") or ""
                 if loc:
-                    resp = await client.get(loc, headers=_HEADERS, cookies=cookies)
+                    resp = await client.get(loc, headers=_headers(), cookies=cookies)
             new_token = _extract_service_token(resp)
     except Exception as e:
         logger.error("[TokenRefresh] 续期请求失败: %s", e)
@@ -135,6 +144,7 @@ async def refresh_account(account, config_manager=None) -> bool:
 
     account.service_token = new_token
     account.login_time = time.strftime("%Y-%m-%d %H:%M:%S")
+    refresh_done(account)
     if config_manager is not None:
         try:
             config_manager.save()

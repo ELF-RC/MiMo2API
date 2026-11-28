@@ -40,6 +40,7 @@ from .batch import (
 )
 from .batch import init_batch_storage as _anthropic_init_batch_storage
 from .mimo_client import MimoClient, MimoApiError, stream_chat
+from .humanize import RiskControlError
 from .config import config_manager
 from .models import OpenAIMessage
 from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo, claim_delivered, release_delivered, get_delivered, release_if_silent
@@ -595,7 +596,7 @@ async def anthropic_messages(
         query = chunks[-1]
         for warmup_query in chunks[:-1]:
             try:
-                await client.call_api(warmup_query, False, model, conversation_id=conv_id)
+                await client.call_api(warmup_query, False, model, conversation_id=conv_id, internal=True)
                 logger.info("[QueryGuard] Sent warmup chunk (%d chars) to conv %s", len(warmup_query), conv_id[:8])
             except Exception as e:
                 logger.error("[QueryGuard] Warmup chunk failed: %s", e)
@@ -704,6 +705,12 @@ async def anthropic_messages(
 
         return anthropic_result
 
+    except RiskControlError as e:
+        release_delivered(conv_id, claimed_fps)
+        raise HTTPException(
+            status_code=e.status_code or 403,
+            detail=_anthropic_error_response(str(e), "api_error"),
+        )
     except MimoApiError as e:
         release_delivered(conv_id, claimed_fps)
         raise HTTPException(

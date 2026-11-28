@@ -66,5 +66,6 @@ async def summarize(prompt: str, model: str, client) -> str:
             # 外部模型失败 → 兜底走 MiMo，保证摘要不中断
             logger.warning("[SummaryModel] 外部摘要模型失败(%s)，回退 MiMo", e)
     # MiMo 回退：复用现有 client（MimoClient.call_api 返回 4 元组）
-    content, _, _, _, _ = await client.call_api(prompt, False, model)
+    # internal=True：摘要属内部调用，只串行化、不卡真人节奏
+    content, _, _, _, _ = await client.call_api(prompt, False, model, internal=True)
     return content

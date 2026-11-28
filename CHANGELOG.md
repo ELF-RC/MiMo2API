@@ -2,6 +2,15 @@
 
 本文件记录 MiMo2API 的所有重要变更。
 
+## [Unreleased] — 2026-11-28
+
+### 新增
+- **拟人化模块（app/humanize.py，默认开启）** — 降低触发「验证真人」的概率：
+  浏览器指纹请求头（sec-ch-ua / sec-fetch-* / Accept-Language，UA 可用 MIMO_UA 覆盖）、
+  同账号请求串行化 + 随机间隔 + 发送前思考延迟、风控识别与冷却熔断（data/risk_control.json，
+  测试/重导入成功自动解除）、续期冷却防 401 风暴、清理删除随机间隔、MIMO_PROXY 出口代理。
+  内部调用（预热/摘要/探活）只串行化不卡节奏；MIMO_HUMANIZE=0 可整体关闭
+
 ## [v2.7.0] — 2026-11-28
 
 ### 新增
