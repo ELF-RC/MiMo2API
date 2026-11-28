@@ -12,13 +12,18 @@ from __future__ import annotations
 import re
 import json
 import uuid
-from typing import Any, Dict, List, Optional, Tuple, Set
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+from .logging_setup import get_logger
+
+logger = get_logger("tool_call")
 
 __all__ = [
     "build_tool_prompt",
     "get_tool_names",
     "extract_tool_call",
     "normalize_tool_call",
+    "normalize_native_tool_call",
     "clean_tool_text",
 ]
 
@@ -69,23 +74,42 @@ def build_tool_prompt(tools: List[Dict[str, Any]], passthrough: bool = False) ->
     #     未知工具（如 shell）会当场报错并循环重试，我们的抽取器根本看不到调用。
     # MiMoML 上游不拦截，会原样落到正文里被服务端提取执行。
     _tools_json = json.dumps(tools, indent=2, ensure_ascii=False)
+
+    # 用第一个工具构造一个“填好值”的 few-shot 示例（永远合法、可直接照抄）
+    try:
+        _ex_func = _safe_get(tools[0], "function", default=tools[0])
+        _ex_name = _safe_get(_ex_func, "name", default="") or "TOOL_NAME"
+        _ex_props = _safe_get(_safe_get(_ex_func, "parameters", default={}), "properties", default={}) or {}
+        _ex_argname = next(iter(_ex_props), "ARG")
+        _ex_json = json.dumps({"name": _ex_name, "arguments": {_ex_argname: "VALUE_HERE"}}, ensure_ascii=False)
+    except Exception:
+        _ex_json = '{"name": "TOOL_NAME", "arguments": {"ARG": "VALUE"}}'
+
     base = f"""<tools>
 {_tools_json}
 </tools>
 
-TOOL CALL FORMAT — when a tool call is needed, output ONLY this form (do not wrap in markdown fences, do not restate this instruction, do not try other formats):
+When you need a tool, output ONLY one fenced JSON block tagged tool_call, and no other text in that turn:
 
-<|MiMoML|tool_calls>
-  <|MiMoML|invoke name="TOOL_NAME">
-    <|MiMoML|parameter name="ARG_NAME"><![CDATA[ARG_VALUE]]></|MiMoML|parameter>
-  </|MiMoML|invoke>
-</|MiMoML|tool_calls>
+```tool_call
+{{"name": "TOOL_NAME", "arguments": {{"ARG_NAME": "ARG_VALUE"}}}}
+```
 
-Rules: use only parameter names defined in the tool schema; all string values go inside <![CDATA[...]]; numbers/booleans stay as plain CDATA text.
+Rules:
+- Use only parameter names defined in the tool schema.
+- Fill every required parameter with a real value. If a required value is unknown, do NOT call the tool — ask the user first.
+- One call per ```tool_call block; multiple calls → multiple blocks.
+- Do NOT use <antml:invoke>, <|MiMoML|...>, or any other format — only the ```tool_call JSON block above.
 
-CRITICAL: <antml:invoke> CANNOT execute the tools above — that channel is reserved for the platform's built-in search/scrape and always fails with "工具调用失败" for any other tool. The ONLY working format is the <|MiMoML|tool_calls> block shown above. When the user asks to use one of these tools you MUST output the MiMoML block; saying the tool is unavailable or that calls failed is a wrong answer.
-
+Filled example (real tool, real parameter — copy this shape exactly):
+```tool_call
+{_ex_json}
+```
 """
+    # T8：contexts_tool 用法说明（补充提示词）——告知模型可调用它存取上下文
+    if "contexts_tool" in get_tool_names(tools):
+        from .contexts_tool import CONTEXTS_TOOL_NOTE
+        base = base + "\n" + CONTEXTS_TOOL_NOTE + "\n"
 
     if passthrough:
         # 透传也必须带最小 MiMoML 规则：裸 JSON 会让模型选它原生的 antml，
@@ -93,7 +117,7 @@ CRITICAL: <antml:invoke> CANNOT execute the tools above — that channel is rese
         return base
 
     prompt = base
-    prompt += "可用工具:\n"
+    prompt += "Available tools:\n"
     for tool in tools:
         func = _safe_get(tool, "function", default={})
         name = _safe_get(func, "name", default="") or _safe_get(tool, "name", default="")
@@ -179,40 +203,56 @@ def extract_tool_call(
 
     text = text.replace("\x00", "")
 
+    # 策略-1: ```tool_call fenced JSON（我们注入的首选格式，支持多调用）
+    tc = _extract_fenced_json_tool_calls(text, tool_names)
+    if tc:
+        return _finish_extract("fenced_json", tc, text)
+
     # 策略0: MiMoML 格式（最高优先级）
     tc = _extract_mimoml_tool_call(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("mimoml", tc, text)
 
     # 策略0.5: <antml:invoke> — MiMo v2.6 上游内置工具的输出格式
     tc = _extract_antml_tool_call(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("antml", tc, text)
 
     # 策略1: TOOL_CALL: name(args)
     tc = _extract_tool_call_pattern(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("tool_call_text", tc, text)
 
     # 策略2: JSON 格式
     tc = _extract_json_tool_call(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("bare_json", tc, text)
 
     # 策略3: <tool_call> XML
     tc = _extract_xml_tool_call(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("tool_call_xml", tc, text)
 
     # 策略4: <function_call> JSON+XML
     tc = _extract_function_call_json(text, tool_names)
     if tc:
-        return tc, clean_tool_text(text)
+        return _finish_extract("function_call_xml", tc, text)
 
     # 无工具调用：若含 MiMoML / 工具标记残留，仍清理再返回
     if _has_ml_keyword(text.lower()) or _has_tool_markers(text):
+        logger.warning("[工具调用] 检测到工具标记但 7 种格式均未解析出调用（格式漂移），已清理标记")
         return None, clean_tool_text(text)
     return None, text
+
+
+def _finish_extract(fmt: str, tc: List[Dict[str, Any]], text: str):
+    """解析成功：记录诊断日志（格式 / 数量 / 工具名），返回 (calls, cleaned_text)。"""
+    names = []
+    for c in tc:
+        fn = _safe_get(c, "function", default={}) or {}
+        names.append(_safe_get(fn, "name", default="?"))
+    logger.info("[工具调用] 格式=%s 解析出 %d 个 tool_call: %s", fmt, len(tc), names)
+    return tc, clean_tool_text(text)
 
 
 def _has_tool_markers(text: str) -> bool:
@@ -223,6 +263,41 @@ def _has_tool_markers(text: str) -> bool:
     ]
     text_lower = text.lower()
     return any(m.lower() in text_lower for m in markers)
+
+
+
+# ─── 策略-1: ```tool_call fenced JSON（注入的首选格式，支持多调用）───
+
+def _extract_fenced_json_tool_calls(text, tool_names):
+    """解析 ```tool_call 围栏里的 JSON（单对象或数组），支持一次多个调用。
+
+    兼容模型把标签写换行的漂移：```tool_call / ```\\ntool_call / ``` tool_call。
+    """
+    calls = []
+    for m in re.finditer(r"```\s*tool_call\s*(.*?)```", text, re.DOTALL | re.IGNORECASE):
+        block = m.group(1).strip()
+        try:
+            data = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        items = data if isinstance(data, list) else [data]
+        for obj in items:
+            if not isinstance(obj, dict):
+                continue
+            name = obj.get("name") or _safe_get(obj.get("function", {}), "name")
+            resolved = _resolve_tool_name(name, tool_names) if name else None
+            if not resolved:
+                continue
+            args = obj.get("arguments") or obj.get("parameters") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (json.JSONDecodeError, ValueError):
+                    args = {"input": args}
+            tc = normalize_tool_call({"name": resolved, "arguments": args})
+            if tc:
+                calls.append(tc)
+    return calls if calls else None
 
 
 # ─── 策略0: MiMoML 格式（最高优先级）─────────────────────
@@ -724,6 +799,33 @@ def normalize_tool_call(raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def normalize_native_tool_call(raw: Any) -> Optional[Dict[str, Any]]:
+    """上游原生 toolCalls → OpenAI tool_call（保留上游 id）。
+
+    上游 v2.6 在 SSE message 里直接下发：
+        {"id": "call_...", "type": "function", "name": "shell", "arguments": "{...}"}
+    下一轮客户端回传的 tool 消息要靠这个 id 对上号，不能重新生成。
+    """
+    if not isinstance(raw, dict):
+        return None
+    fn = raw.get("function") if isinstance(raw.get("function"), dict) else None
+    name = (fn or {}).get("name") or raw.get("name") or ""
+    if not name:
+        return None
+    args = (fn or {}).get("arguments")
+    if args is None:
+        args = raw.get("arguments", "{}")
+    if not isinstance(args, str):
+        args = json.dumps(args, ensure_ascii=False)
+    func = {"name": str(name), "arguments": args or "{}"}
+    _fixup_skill_params(func)
+    return {
+        "id": raw.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": func,
+    }
+
+
 # ─── 参数修复：skill_name → name 兼容 ─────────────────────
 
 _SKILL_TOOLS = {"skill_view", "skill_manage", "use_skill"}
@@ -797,13 +899,15 @@ def clean_tool_text(text: str) -> str:
     text = re.sub(r"</?function=\w+>", "", text, flags=re.IGNORECASE)
     text = re.sub(r"<parameter=\w+>", "", text)
     text = re.sub(r"</parameter>", "", text)
+    # ```tool_call 围栏块残留（解析失败/未识别时整块剔除；兼容 ```\ntool_call 漂移）
+    text = re.sub(r"```\s*tool_call\s*.*?```", "", text, flags=re.DOTALL | re.IGNORECASE)
     # JSON tool_call 块
     text = re.sub(
         r"```(?:json)?\s*\n?\s*\{.*?\"tool_call\".*?\}\s*\n?\s*```",
         "", text, flags=re.DOTALL
     )
-    # 空代码块
-    text = re.sub(r"```\w*\s*\n?\s*```", "", text)
+    # 空代码块（负向断言：不吞掉后随的 ```tool_call 开栏）
+    text = re.sub(r"```\w*\s*\n?\s*```(?!tool_call)", "", text, flags=re.IGNORECASE)
     # 多余空行
     text = re.sub(r"\n{3,}", "\n\n", text)
 

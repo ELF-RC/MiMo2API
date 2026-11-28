@@ -156,6 +156,27 @@ def _shell_impl(args: Dict[str, Any]) -> Dict[str, Any]:
 # 备注：search / scrape 由上游原生执行，不放在此处。
 # 如需扩展，可在 routes.py 里继续使用 antml:invoke 协议。
 
+# ─── contexts_tool（上下文记录，运行在本服务端） ────────────
+from .contexts_tool import CONTEXTS_TOOL_DEF, contexts_tool_impl  # noqa: E402
+
+_ctx_fn = CONTEXTS_TOOL_DEF["function"]
+
+
+def with_contexts_tool(tools):
+    """把 contexts_tool 定义并入工具列表（模型可调用它存取上下文）。
+
+    客户端未传 tools 时也注入，保证模型始终知道这个服务端工具。
+    """
+    merged = list(tools) if tools else []
+    for t in merged:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if (fn.get("name") or "") == "contexts_tool":
+            return merged
+    merged.append(CONTEXTS_TOOL_DEF)
+    return merged
+
 _default_registry = ToolRegistry()
 _default_registry.register(Tool(
     name="list_files",
@@ -182,6 +203,13 @@ _default_registry.register(Tool(
         "required": ["command"],
     },
     execute=_shell_impl,
+    sync=True,
+))
+_default_registry.register(Tool(
+    name=_ctx_fn["name"],
+    description=_ctx_fn["description"],
+    parameters=_ctx_fn["parameters"],
+    execute=contexts_tool_impl,
     sync=True,
 ))
 
