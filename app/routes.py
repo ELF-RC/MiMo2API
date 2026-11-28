@@ -7,9 +7,11 @@ import time
 import uuid
 import json
 import asyncio
+import hashlib
 import re
+import threading
 import httpx
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Header, Request, Depends
 from fastapi.responses import StreamingResponse, Response, JSONResponse
@@ -20,13 +22,19 @@ from .models import (
 )
 from .config import config_manager, MimoAccount
 from .mimo_client import MimoClient, MimoApiError, stream_chat
-from .utils import parse_curl, build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
+from .utils import (parse_curl, build_query_from_messages, build_chunked_queries,
+                    extract_medias_from_messages, upload_media_to_mimo,
+                    upload_text_file_to_mimo, claim_delivered, release_delivered,
+                    get_delivered, release_if_silent as _release_if_silent,
+                    _serialize_tool_calls, _format_tool_result)
 from .context_compressor import compress_messages, truncate_messages, should_compress
-from .tool_call import extract_tool_call, normalize_tool_call, get_tool_names, clean_tool_text  # build_tool_prompt unused
+from .tool_call import (extract_tool_call, normalize_tool_call, normalize_native_tool_call,
+                        get_tool_names, clean_tool_text)  # build_tool_prompt unused
 from .tool_sieve import StreamSieve
 from .usage_store import add_usage as _add_usage, get_usage as _get_usage, clear_usage as _clear_usage
 from .session_store import (
     get_or_create_session as _get_or_create_session,
+    find_session_across_accounts as _find_session_across_accounts,
     update_tokens as _update_session_tokens,
     update_fingerprint as _update_session_fingerprint,
     get_expired_sessions as _get_expired_sessions,
@@ -38,7 +46,10 @@ from .response_store import (
     delete_response_record as _delete_response_record,
     update_response_record as _update_response_record,
 )
-from .tools import registry as tool_registry
+from .tools import registry as tool_registry, with_contexts_tool
+from .logging_setup import get_logger, trunc
+
+logger = get_logger("routes")
 
 
 def format_tool_results(tool_results: list) -> str:
@@ -76,6 +87,165 @@ def format_tool_results(tool_results: list) -> str:
             lines.append(f"  {str(res)[:200]}")
         lines.append("")
     return "\n".join(lines)
+
+
+def _tool_call_name(tc: dict) -> str:
+    """取 tool_call 的工具名（兼容 dict / pydantic）。"""
+    fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+    return (fn.get("name", "") or "") if isinstance(fn, dict) else ""
+
+
+# ─── 服务端工具结果暂存（跨轮次回灌）─────────────────────────
+# 同一轮里模型既调客户端工具又调服务端工具时，服务端工具结果不能塞进
+# assistant content（OpenCode 会当正文，且和 tool_calls 混在一起）。
+# 先按「对话身份」暂存，下一轮请求构建 query 时作为上下文回灌给模型。
+_PENDING_SERVER_RESULTS: Dict[str, dict] = {}
+_PENDING_LOCK = threading.Lock()
+_PENDING_TTL = 900  # 15 分钟
+
+
+def _conversation_key(messages) -> Optional[str]:
+    """稳定的对话身份：system 全文 + 首条 user。跨 conv 重建仍能对上。"""
+    system_text = ""
+    first_user = ""
+    for m in messages or []:
+        role = getattr(m, "role", "")
+        content = getattr(m, "content", "")
+        if role == "system" and not system_text:
+            system_text = str(content or "")
+        elif role == "user" and not first_user:
+            first_user = str(content or "")
+    if not first_user:
+        return None
+    return hashlib.sha256((system_text + "\x00" + first_user).encode("utf-8")).hexdigest()[:32]
+
+
+def _remember_server_results(key: Optional[str], results: list) -> None:
+    if not key or not results:
+        return
+    with _PENDING_LOCK:
+        now = time.time()
+        for k, v in list(_PENDING_SERVER_RESULTS.items()):
+            if now - v.get("ts", 0) > _PENDING_TTL:
+                _PENDING_SERVER_RESULTS.pop(k, None)
+        _PENDING_SERVER_RESULTS[key] = {"ts": now, "results": list(results)}
+    logger.info("[工具结果] 暂存 %d 条服务端工具结果 key=%s（下一轮回灌）",
+                len(results), key[:8])
+
+
+def _pop_server_results(key: Optional[str]) -> list:
+    if not key:
+        return []
+    with _PENDING_LOCK:
+        item = _PENDING_SERVER_RESULTS.pop(key, None)
+    if not item:
+        return []
+    if time.time() - item.get("ts", 0) > _PENDING_TTL:
+        return []
+    logger.info("[工具结果] 回灌 %d 条服务端工具结果 key=%s",
+                len(item.get("results") or []), key[:8])
+    return item.get("results") or []
+
+
+def _format_server_results_note(results: list) -> str:
+    """把暂存的服务端工具结果拼成 query 末尾的上下文（不作为用户提问）。"""
+    blocks = []
+    for r in results or []:
+        try:
+            body = json.dumps(r.get("result"), ensure_ascii=False)
+        except Exception:
+            body = str(r.get("result"))
+        blocks.append(_format_tool_result(body, r.get("id", ""), r.get("name", "")))
+    if not blocks:
+        return ""
+    return ("\nuser: [系统自动执行的服务端工具结果，仅作为继续回答的上下文，不用回复本条]\n"
+            + "\n".join(blocks))
+
+
+def _build_server_followup_query(server_results: list, tools: list, passthrough: bool,
+                                 base_query: str = "", is_native: bool = False,
+                                 native_calls: list = None) -> str:
+    """纯服务端工具执行完后，构造回灌给模型的继续查询。
+
+    - text 工具调用：上游 conv 里已有模型自己的文本调用，只发 tool 结果；
+    - native 工具调用：上游 conv 已废弃，用「原 query + assistant 调用 + tool 结果」新建。
+    """
+    result_blocks = []
+    for r in server_results or []:
+        try:
+            body = json.dumps(r.get("result"), ensure_ascii=False)
+        except Exception:
+            body = str(r.get("result"))
+        result_blocks.append(_format_tool_result(body, r.get("id", ""), r.get("name", "")))
+    if is_native:
+        assistant_text = _serialize_tool_calls(native_calls or [])
+        parts = [base_query.rstrip()]
+        if assistant_text:
+            parts.append("assistant: " + assistant_text)
+        parts.extend("tool: " + b for b in result_blocks)
+        return "\n".join(parts)
+    # 文本调用：system+tools+tool 结果（与正常 continuation 形状一致）
+    msgs = []
+    for r in server_results or []:
+        try:
+            content = json.dumps(r.get("result"), ensure_ascii=False)
+        except Exception:
+            content = str(r.get("result"))
+        msgs.append(OpenAIMessage(role="tool", content=content,
+                                  tool_call_id=r.get("id", ""),
+                                  name=r.get("name", "")))
+    return build_query_from_messages(msgs, tools=tools, passthrough=passthrough)
+
+
+def _execute_tool_calls(tool_calls: list, client_tool_names: set = None) -> tuple:
+    """T2/T8 工具归属拆分（chat/completions 与 responses 共用，行为一致）：
+
+    - 客户端自己声明过的工具（client_tool_names）→ 原样返回，交客户端执行；
+    - 其余注册在 tool_registry 的服务端工具（contexts_tool / list_files / shell）
+      → 本端执行，结果格式化为文本（结果即回复）。
+
+    注意：客户端 tools 里同名工具优先归客户端。否则 OpenCode 的 shell 会被
+    服务端 registry 截胡，客户端永远等不到 tool_calls，agent 循环直接断掉。
+
+    Returns:
+        (client_tool_calls, server_results_text, server_results)
+        - client_tool_calls: 需交客户端执行的调用，None 表示没有
+        - server_results_text: 服务端工具结果的展示文本（兼容旧调用）
+        - server_results: [{"id","name","result"}]，用于回灌给模型/暂存
+    """
+    if not tool_calls:
+        return None, None, []
+    client_tool_names = client_tool_names or set()
+    client_calls = []
+    tool_results = []
+    server_results = []
+    for tc in tool_calls:
+        fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+        name = fn.get("name", "") if isinstance(fn, dict) else ""
+        args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (json.JSONDecodeError, ValueError):
+                args = {"input": args}
+        if name and tool_registry.has(name) and name not in client_tool_names:
+            import time as _time
+            _t0 = _time.monotonic()
+            logger.info("[工具执行] %s 参数=%s", name, trunc(args, 300))
+            res = tool_registry.execute(name, args)
+            logger.info("[工具执行] %s 完成(%.0fms) 结果=%s",
+                        name, (_time.monotonic() - _t0) * 1000, trunc(res, 500))
+            tool_results.append({"name": name, "result": res})
+            server_results.append({
+                "id": tc.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                "name": name,
+                "result": res,
+            })
+        else:
+            client_calls.append(tc)
+    server_text = format_tool_results(tool_results) if tool_results else None
+    return (client_calls or None), server_text, server_results
+
 
 router = APIRouter()
 
@@ -173,7 +343,7 @@ async def _do_discover() -> list:
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(MODELS_CONFIG_URL, headers={"User-Agent": "Mozilla/5.0"})
             if r.status_code != 200:
-                print(f"[模型发现] config端点返回 {r.status_code}")
+                logger.warning("[模型发现] config端点返回 %s", r.status_code)
                 async with _models_lock:
                     _models_cache = []
                     _MODELS_META = {}
@@ -188,13 +358,13 @@ async def _do_discover() -> list:
                     seen.add(name)
                     raw.append(name)
             if not raw:
-                print("[模型发现] modelConfigListNg 为空")
+                logger.warning("[模型发现] modelConfigListNg 为空")
                 async with _models_lock:
                     _models_cache = []
                     _MODELS_META = {}
                 return []
     except Exception as e:
-        print(f"[模型发现] 请求失败: {e}")
+        logger.error("[模型发现] 请求失败: %s", e)
         async with _models_lock:
             _models_cache = []
             _MODELS_META = {}
@@ -214,7 +384,7 @@ async def _do_discover() -> list:
     async with _models_lock:
         _models_cache = models
         _MODELS_META = meta
-    print(f"[模型发现] 最新系列 {len(models)} 个: {models}")
+    logger.info("[模型发现] 最新系列 %d 个: %s", len(models), models)
     return models
 
 
@@ -255,7 +425,7 @@ async def _background_refresh():
     try:
         await _do_discover()
     except Exception as e:
-        print(f"[模型发现] 后台刷新失败: {e}")
+        logger.error("[模型发现] 后台刷新失败: %s", e)
 
 
 @router.get("/v1/models")
@@ -413,16 +583,29 @@ def _build_response(
     message = OpenAIMessage(role="assistant", content=content, tool_calls=tool_calls)
     usage_obj = None
     if usage:
+        prompt = usage.get("promptTokens", 0)
+        completion = usage.get("completionTokens", 0)
+        native = usage.get("nativeUsage") or {}
+        ctd = native.get("completion_tokens_details") or {}
+        ptd = native.get("prompt_tokens_details") or {}
+        reasoning = ctd.get("reasoning_tokens") or native.get("reasoningTokens") or native.get("reasoning_tokens") or 0
+        cached = ptd.get("cached_tokens") or native.get("cachedTokens") or 0
         usage_obj = OpenAIUsage(
-            prompt_tokens=usage.get("promptTokens", 0),
-            completion_tokens=usage.get("completionTokens", 0),
-            total_tokens=usage.get("promptTokens", 0) + usage.get("completionTokens", 0)
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=prompt + completion,
+            prompt_tokens_details={"cached_tokens": cached, "audio_tokens": 0},
+            completion_tokens_details={
+                "reasoning_tokens": reasoning, "audio_tokens": 0,
+                "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0,
+            },
         )
     return OpenAIResponse(
         id=msg_id, object="chat.completion",
         created=int(time.time()), model=model,
         choices=[OpenAIChoice(index=0, message=message, finish_reason=finish_reason)],
-        usage=usage_obj or OpenAIUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        usage=usage_obj or OpenAIUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        system_fingerprint="fp_mimo2api"
     )
 
 
@@ -457,7 +640,32 @@ def _build_chunk(
     return f"data: {json.dumps(data)}\n\n"
 
 
+
+
+def _usage_only_chunk(msg_id: str, model: str, created: int, usage: dict) -> str:
+    """stream_options.include_usage：流末发一个 choices 为空、只带 usage 的 chunk。"""
+    prompt = (usage or {}).get("promptTokens", 0)
+    completion = (usage or {}).get("completionTokens", 0)
+    obj = {
+        "id": msg_id, "object": "chat.completion.chunk",
+        "created": created, "model": model, "choices": [],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                  "total_tokens": prompt + completion},
+    }
+    return f"data: {json.dumps(obj)}\n\n"
+
 # ─── 聊天接口 ─────────────────────────────────────────────────
+
+
+
+# ── /v1/embeddings：MiMo 后端无向量模型，如实回 501 ──
+@router.post("/v1/embeddings")
+async def embeddings():
+    raise HTTPException(status_code=501, detail={"error": {
+        "message": "embeddings is not supported: the MiMo backend has no embedding model. "
+                   "Wire a real embedding backend (e.g. local bge) or use /v1/chat/completions.",
+        "type": "invalid_request_error", "param": None, "code": "not_implemented",
+    }})
 
 @router.post("/v1/chat/completions")
 async def chat_completions(
@@ -470,6 +678,13 @@ async def chat_completions(
         raise HTTPException(status_code=401, detail={"error": {"message": "invalid api key"}})
 
     """OpenAI兼容的聊天接口。"""
+
+    # 请求详录（参数一览，可从日志复原请求形态）
+    logger.info("[请求] chat.completions model=%s messages=%d stream=%s tools=%d "
+                "tool_choice=%s reasoning_effort=%s passthrough=%s audio=%s",
+                request.model, len(request.messages or []), request.stream,
+                len(request.tools) if request.tools else 0, request.tool_choice,
+                request.reasoning_effort, request.passthrough, bool(request.audio))
 
     # # 请求日志（发版时关闭）
     # try:
@@ -490,12 +705,31 @@ async def chat_completions(
     # except Exception:
     #     pass
 
-    account = config_manager.get_next_account()
+    # ── T4 对话→账号粘性绑定 ──
+    # conv_id 由会话指纹匹配决定，可能在取账号之后才确定；因此先跨账号
+    # 识别已有会话（得到 conv 归属），再按对话取账号。新对话绑到当前
+    # 负载最低的账号，新建会话后回写绑定。同一对话固定用同一账号。
+    _existing = _find_session_across_accounts(request.messages, request.model)
+    if _existing:
+        _owner_uid, _hint_conv = _existing
+        config_manager.bind_conversation(_hint_conv, _owner_uid)
+        account = config_manager.get_account_for_conversation(_hint_conv)
+    else:
+        account = config_manager.get_account_for_conversation(None)
     if not account:
         raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
 
     # 转换 tools 为字典列表
     tools_dict = [t.dict() if hasattr(t, 'dict') else t for t in request.tools] if request.tools else None
+    # 客户端自己声明的工具名：同名时优先归客户端执行（否则 shell 会被服务端截胡）
+    client_tool_names = set(get_tool_names(tools_dict)) if tools_dict else set()
+    # tool_choice=none：明确不调用工具 → 不注入工具定义，模型不会产生 tool_calls
+    if request.tool_choice == "none":
+        tools_dict = None
+        client_tool_names = set()
+    else:
+        # T8：并入 contexts_tool（服务端上下文记录工具），模型可随时调用存取上下文
+        tools_dict = with_contexts_tool(tools_dict)
 
     # 提取媒体和文本文件
     query_text, base64_medias, text_files, processed_msgs = extract_medias_from_messages(request.messages)
@@ -560,6 +794,10 @@ async def chat_completions(
     # 构建查询
     passthrough_mode = request.passthrough or config_manager.config.tools_passthrough
 
+    # 服务端工具结果跨轮回灌：对话身份 + 上一轮暂存结果
+    conv_key = _conversation_key(request.messages)
+    pending_note = _format_server_results_note(_pop_server_results(conv_key))
+
     # 思考强度纯透传：客户端传了才开启并写入 modelConfig
     reasoning_effort = (request.reasoning_effort or "").strip().lower() or None
     thinking = bool(reasoning_effort)
@@ -569,10 +807,16 @@ async def chat_completions(
     conv_id, conv_is_new = _get_or_create_session(
         account.user_id, request.messages, request.model
     )
+    # 新会话/续接后回写对话→账号绑定（同一对话固定同一账号）
+    config_manager.bind_conversation(conv_id, account.user_id)
     # 立即用当前消息更新指纹（对新会话：设置初值；对已有会话：更新续接后的指纹）
     _update_session_fingerprint(account.user_id, conv_id, request.messages)
 
-    # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
+    # ── 投递去重：快照+抢占（无 await 间隙，并发下选择结果一致）──
+    # 发送前登记本会话消息指纹，防并发连发/客户端重放重复投递；
+    # 任何发送失败路径 release_delivered 还原，允许下一轮重发。
+    pre_delivered = get_delivered(conv_id)
+    claimed_fps = claim_delivered(conv_id, request.messages)
     # 新会话时构建全量 query，超长则根据模式裁剪或压缩
     needs_compression = conv_is_new and should_compress(request.messages)
 
@@ -585,13 +829,13 @@ async def chat_completions(
             for warmup_query in chunks[:-1]:
                 try:
                     await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
-                    print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+                    logger.info("[QueryGuard] Sent warmup chunk (%d chars) to conv %s", len(warmup_query), conv_id[:8])
                 except Exception as e:
-                    print(f"[QueryGuard] Warmup chunk failed: {e}")
+                    logger.error("[QueryGuard] Warmup chunk failed: %s", e)
         else:
             query = build_query_from_messages(
                 request.messages, tools=tools_dict, passthrough=passthrough_mode,
-                continuation=True
+                continuation=True, conv_id=conv_id, delivered=pre_delivered
             )
     else:
         # 新会话且超长：根据 compression_mode 选择处理方式
@@ -611,20 +855,25 @@ async def chat_completions(
                 try:
                     await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
                 except Exception as e:
-                    print(f"[QueryGuard] Warmup chunk failed: {e}")
+                    logger.error("[QueryGuard] Warmup chunk failed: %s", e)
             needs_compression = False  # 已裁剪，不需要流式压缩
 
     # 流式响应
     if request.stream:
         return StreamingResponse(
-            _stream_response(client, query, thinking, effective_model, tools_dict, multi_medias, passthrough=passthrough_mode,
+            _release_if_silent(
+                _stream_response(client, query, thinking, effective_model, tools_dict, multi_medias, passthrough=passthrough_mode,
+                             include_usage=bool((request.stream_options or {}).get("include_usage")),
                              conv_id=conv_id, account_id=account.user_id,
                              needs_compression=needs_compression,
                              raw_messages=request.messages if needs_compression else None,
                              raw_tools=tools_dict if needs_compression else None,
                              raw_passthrough=passthrough_mode if needs_compression else None,
                              effective_model=effective_model,
+                             client_tool_names=client_tool_names,
+                             conv_key=conv_key, pending_note=pending_note,
                              reasoning_effort=reasoning_effort),
+                conv_id, claimed_fps),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -645,9 +894,11 @@ async def chat_completions(
             try:
                 await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
             except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
+                logger.error("[QueryGuard] Warmup chunk failed: %s", e)
+    if pending_note and query:
+        query += pending_note
     try:
-        content, think_content, usage, citations = await client.call_api(
+        content, think_content, usage, citations, native_tool_calls = await client.call_api(
             query, thinking, effective_model, multi_medias, conversation_id=conv_id,
             reasoning_effort=reasoning_effort)
 
@@ -662,6 +913,20 @@ async def chat_completions(
         # 清理模型输出杂质
         content = _strip_tool_result_blocks(content)
 
+        # 额外 think 块合并（与 /v1/responses 一致：_parse_think_tags 只剥第一个）
+        remaining_thinks = []
+        cleaned_content = re.sub(
+            r'<think>(.*?)</think>',
+            lambda m: remaining_thinks.append(m.group(1).strip()) or '',
+            content,
+            flags=re.DOTALL
+        )
+        remaining_thinks = [t for t in remaining_thinks if t]
+        if remaining_thinks:
+            content = cleaned_content.strip()
+            extra_think = '\n'.join(remaining_thinks)
+            think_content = (think_content + '\n' + extra_think).strip() if think_content else extra_think
+
         msg_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
         # 提取工具调用
@@ -670,12 +935,25 @@ async def chat_completions(
         _raw_for_marker = content
         if tools_dict:
             tool_names = get_tool_names(tools_dict)
-            result = extract_tool_call(content, tool_names)
-            if result:
-                if result[0]:
-                    tool_calls = result[0]  # List[Dict]
-                if result[1] is not None:
-                    content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
+            # 优先采用上游原生 toolCalls（v2.6 直接按 OpenAI 协议下发）。
+            # 上游会自行执行并回失败回执，所以本端拿到调用后立即废弃该会话，
+            # 下一轮用完整历史新建会话（避免上游上下文里残留失败回执）。
+            if native_tool_calls:
+                known = set(tool_names)
+                tool_calls = [normalize_native_tool_call(tc) for tc in native_tool_calls]
+                tool_calls = [tc for tc in tool_calls if tc and _tool_call_name(tc) in known]
+                if tool_calls:
+                    logger.info("[工具调用] chat(非流式) 上游原生 toolCalls %d 个: %s，废弃会话 %s",
+                                len(tool_calls), [_tool_call_name(tc) for tc in tool_calls],
+                                (conv_id or "")[:12])
+                    _remove_session(account.user_id, conv_id)
+            if not tool_calls:
+                result = extract_tool_call(content, tool_names)
+                if result:
+                    if result[0]:
+                        tool_calls = result[0]  # List[Dict]
+                    if result[1] is not None:
+                        content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
 
         # 清洗工具名前缀
         # 未命中工具调用时兜底清洗标记残留；命中时 extract_tool_call 已返回清洗后文本，不可再 clean（会抹掉标记）
@@ -687,53 +965,58 @@ async def chat_completions(
         if tools_dict and not tool_calls and _raw_for_marker and any(
             mk in _raw_for_marker for mk in TOOL_MARKER_SNIPPETS
         ):
-            content = (content or "").rstrip() + "\n\n[提示] 工具调用格式无法解析、未执行。请只用 <|MiMoML|tool_calls><|MiMoML|invoke name=\"...\"><|MiMoML|parameter name=\"...\"><![CDATA[...]]></|MiMoML|parameter></|MiMoML|invoke></|MiMoML|tool_calls> 格式重新输出一次工具调用；不要用 antml（会被上游拦截），不要尝试其他格式。"
+            logger.warning("[工具调用] chat(非流式) 检测到工具标记但未解析出调用，已回格式提示")
+            content = (content or "").rstrip() + "\n\n[工具调用未识别，已跳过；如需调用请改用 ```tool_call JSON 格式重发]"
 
-        # 服务端执行工具调用（非内置两个工具：search / scrape）
-        # 内置两个工具由上游原生执行；其他工具由本服务端执行并返回结果。
+        # T2/T8 工具归属拆分：服务端工具（registry：contexts_tool / list_files / shell）
+        # 由本端执行，结果即回复；其余为客户端工具 → 标准 tool_calls 回传客户端执行
+        # （与 /v1/responses 行为一致）
+        server_text = None
         if tool_calls:
-            tool_results = []
-            for tc in tool_calls:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name = fn.get("name", "")
-                args = fn.get("arguments", "{}")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except (json.JSONDecodeError, ValueError):
-                        args = {"input": args}
-                if tool_registry.has(name):
-                    res = tool_registry.execute(name, args)
-                    tool_results.append({"name": name, "result": res})
-                else:
-                    tool_results.append({"name": name, "result": {"error": f"未知工具: {name}"}})
-
-            # 格式化结果为文本，返回给客户端
-            content = format_tool_results(tool_results)
-
-            # 工具执行完成，不再返回 tool_calls
-            tool_calls = None
+            _tc_names = [_tool_call_name(tc) for tc in tool_calls]
+            logger.info("[工具调用] chat(非流式) 待拆分 %d 个: %s", len(tool_calls), _tc_names)
+            tool_calls, server_text, _server_results = _execute_tool_calls(tool_calls, client_tool_names)
+            if tool_calls and _server_results:
+                # 混合调用：服务端结果暂存，下一轮作为上下文回灌，避免混进正文
+                _remember_server_results(conv_key, _server_results)
+                server_text = None
+            logger.info("[工具调用] chat(非流式) 拆分结果：客户端 %d 个 %s，服务端结果 %s",
+                        len(tool_calls or []), [_tool_call_name(tc) for tc in tool_calls or []],
+                        "有" if server_text else "无")
 
         if tool_calls:
+            logger.info("[完成] chat.completions 非流式 finish=tool_calls content=%d字 think=%d字 "
+                        "client_tools=%s usage=%s",
+                        len(server_text or ""), len(think_content or ""),
+                        [_tool_call_name(tc) for tc in tool_calls],
+                        trunc(usage, 200))
             return _build_response(
                 msg_id, request.model,
-                content=None, tool_calls=tool_calls,
+                content=server_text, tool_calls=tool_calls,
                 finish_reason="tool_calls", usage=usage
             )
         else:
+            if server_text:
+                # 纯服务端工具：执行结果即回复
+                content = server_text
             full_content = content
             if think_content:
                 full_content = f"{THINK_OPEN}{think_content}{THINK_CLOSE}\n{content}"
+            logger.info("[完成] chat.completions 非流式 finish=stop content=%d字 think=%d字 usage=%s",
+                        len(content or ""), len(think_content or ""), trunc(usage, 200))
             return _build_response(
                 msg_id, request.model,
                 content=full_content, finish_reason="stop", usage=usage
             )
 
     except MimoApiError as e:
+        release_delivered(conv_id, claimed_fps)
+        logger.error("[上游错误] chat.completions 非流式 MiMo HTTP %s: %s",
+                     e.status_code, trunc(e.response_body, 300))
         raise HTTPException(status_code=e.status_code, detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}})
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        release_delivered(conv_id, claimed_fps)
+        logger.exception("[错误] chat.completions 非流式异常: %s", e)
         raise HTTPException(status_code=500, detail={"error": {"message": str(e)}})
 
 
@@ -747,8 +1030,17 @@ async def _stream_response(
     raw_tools: list = None,
     raw_passthrough: bool = False,
     effective_model: str = None,
-    reasoning_effort: str | None = None,
+    client_tool_names: set = None,
+    conv_key: str = None,
+    pending_note: str = "",
+    reasoning_effort: Optional[str] = None,
+    include_usage: bool = False,
+    emit_initial: bool = True,
+    _depth: int = 0,
+    _msg_id: str = None,
+    _created_t: int = None,
 ):
+    last_usage = None  # 兜底初始化，避免 include_usage 分支引用未定义变量
     """流式响应生成器。
 
     行为矩阵：
@@ -762,18 +1054,19 @@ async def _stream_response(
     - 捕获 httpx.ReadTimeout
     - 无工具调用时也清理工具名前缀
     """
-    msg_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-    created_t = int(time.time())
+    msg_id = _msg_id or f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created_t = _created_t if _created_t is not None else int(time.time())
 
-    # 初始 role delta
-    yield _build_chunk(msg_id, model, created=created_t, role="assistant")
+    # 初始 role delta（递归续轮不再发）
+    if emit_initial:
+        yield _build_chunk(msg_id, model, created=created_t, role="assistant")
 
     # 压缩模式：先提示，再根据模式裁剪/压缩，然后重建 query
     if needs_compression and raw_messages:
         mode = "compress"  # 默认 LLM 压缩（裁剪模式已在 chat_completions 里处理）
         if mode == "compress":
             yield _build_chunk(msg_id, model, created=created_t, content="正在压缩上下文，请稍候...")
-            print(f"[ContextCompressor] 开始 LLM 压缩 {len(raw_messages)} 条消息")
+            logger.info("[压缩] chat(流式) 开始 LLM 压缩 %d 条消息", len(raw_messages))
             _, compressed_msgs = await compress_messages(raw_messages, effective_model, client)
         else:
             yield _build_chunk(msg_id, model, created=created_t, content="正在裁剪上下文，请稍候...")
@@ -786,8 +1079,12 @@ async def _stream_response(
             try:
                 await client.call_api(warmup_query, False, effective_model, conversation_id=conv_id)
             except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
+                logger.error("[QueryGuard] Warmup chunk failed: %s", e)
         yield _build_chunk(msg_id, model, created=created_t, content="处理完成，正在生成回复...")
+
+    # 上一轮混合调用暂存的服务端工具结果：作为上下文回灌
+    if pending_note and query:
+        query += pending_note
 
     has_tools = tools is not None
 
@@ -810,12 +1107,25 @@ async def _stream_response(
             last_usage = None
 
             pending_text = ""
+            native_tool_calls = []  # 上游原生 toolCalls（v2.6）
             async for sse_data in stream_chat(
                 client, query, thinking, model, multi_medias,
                 conversation_id=conv_id, reasoning_effort=reasoning_effort,
+                stop_on_tool_calls=set(tool_names),
             ):
-                if sse_data.get("type") == "usage":
+                stype = sse_data.get("type")
+                if stype == "usage":
                     last_usage = sse_data
+                    continue
+                if stype == "tool_results":
+                    # 上游自执行工具的回执，本端不要（结果由客户端执行）
+                    continue
+                if stype == "tool_calls":
+                    known = set(tool_names)
+                    for _tc in sse_data.get("data") or []:
+                        _norm = normalize_native_tool_call(_tc)
+                        if _norm and _tool_call_name(_norm) in known:
+                            native_tool_calls.append(_norm)
                     continue
                 chunk = sse_data.get("content", "")
                 if not chunk:
@@ -891,6 +1201,17 @@ async def _stream_response(
                     elif ev.type == 'tool_calls':
                         collected_tool_calls.extend(ev.data)
 
+            # 上游原生 toolCalls 优先：客户端工具直接回传，不再走上游自执行。
+            # 该轮上游会话已产生失败回执（上游会在我们 return 前先执行），
+            # 必须废弃 conv；下一轮按完整历史新建会话。
+            if native_tool_calls:
+                collected_tool_calls = native_tool_calls + collected_tool_calls
+                logger.info("[工具调用] chat(流式) 上游原生 toolCalls %d 个: %s，废弃会话 %s",
+                            len(native_tool_calls),
+                            [_tool_call_name(tc) for tc in native_tool_calls],
+                            (conv_id or "")[:12])
+                _remove_session(account_id, conv_id)
+
             # 刷新 sieve，回收最终残留 text/tool_calls
             for ev in sieve.flush():
                 if ev.type == 'text':
@@ -904,27 +1225,74 @@ async def _stream_response(
                     collected_tool_calls.extend(ev.data)
 
             # 格式失败反馈（流式）：见过工具标记但没解析出调用 → 明确告知格式，打断瞎猜循环
-            if not collected_tool_calls and saw_marker:
+            if not collected_tool_calls and saw_marker and not native_tool_calls:
+                logger.warning("[工具调用] chat(流式) 检测到工具标记但未解析出调用，已回格式提示")
                 yield _build_chunk(msg_id, model, created=created_t,
-                                   content="\n\n[提示] 工具调用格式无法解析、未执行。请只用 <|MiMoML|tool_calls><|MiMoML|invoke name=\"...\"><|MiMoML|parameter name=\"...\"><![CDATA[...]]></|MiMoML|parameter></|MiMoML|invoke></|MiMoML|tool_calls> 格式重新输出一次工具调用；不要用 antml（会被上游拦截），不要尝试其他格式。")
+                                   content="\n\n[工具调用未识别，已跳过；如需调用请改用 ```tool_call JSON 格式重发]")
 
             if collected_tool_calls:
-                # 有工具调用 → 不发 content，只发 tool_calls
-                streaming_tc = [{**tc, "index": i} for i, tc in enumerate(collected_tool_calls)]
+                # T2/T8 工具归属拆分：服务端工具本端执行（结果即正文），
+                # 客户端工具 → 只发 tool_calls（不发模型正文，避免同条消息 content+tool_calls）
+                logger.info("[工具调用] chat(流式) 待拆分 %d 个: %s",
+                            len(collected_tool_calls), [_tool_call_name(tc) for tc in collected_tool_calls])
+                client_tc, server_text, server_results = _execute_tool_calls(collected_tool_calls, client_tool_names)
+                logger.info("[工具调用] chat(流式) 拆分结果：客户端 %d 个 %s，服务端结果 %s",
+                            len(client_tc or []), [_tool_call_name(tc) for tc in client_tc or []],
+                            "有" if server_text else "无")
+            else:
+                client_tc, server_text, server_results = None, None, []
+
+            if client_tc:
+                # 混合调用：服务端结果不塞进 assistant content（OpenCode 会当正文），
+                # 暂存到下一轮请求构建 query 时回灌。
+                if server_results:
+                    _remember_server_results(conv_key, server_results)
+                streaming_tc = [{**tc, "index": i} for i, tc in enumerate(client_tc)]
                 yield _build_chunk(msg_id, model, created=created_t,
                                    tool_calls=streaming_tc, finish_reason="tool_calls")
-                yield "data: [DONE]\n\n"
-                if last_usage:
-                    _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
-                    _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
+            elif server_text and server_results and _depth < 3:
+                # 纯服务端工具：不结束本轮，把结果回灌给模型继续生成。
+                if native_tool_calls:
+                    follow_conv = uuid.uuid4().hex[:32]
+                    follow_query = _build_server_followup_query(
+                        server_results, tools, passthrough,
+                        base_query=query or "", is_native=True,
+                        native_calls=collected_tool_calls,
+                    )
+                else:
+                    follow_conv = conv_id
+                    follow_query = _build_server_followup_query(
+                        server_results, tools, passthrough,
+                    )
+                logger.info("[工具调用] chat(流式) 纯服务端工具 %s，回灌结果继续（depth=%d, conv=%s）",
+                            [_tool_call_name(tc) for tc in collected_tool_calls],
+                            _depth + 1, (follow_conv or "")[:12])
+                async for _chunk in _stream_response(
+                    client, follow_query, thinking, model, tools, multi_medias,
+                    passthrough=passthrough, conv_id=follow_conv,
+                    account_id=account_id, effective_model=effective_model,
+                    client_tool_names=client_tool_names, conv_key=conv_key,
+                    reasoning_effort=reasoning_effort, include_usage=include_usage,
+                    emit_initial=False, _depth=_depth + 1,
+                    _msg_id=msg_id, _created_t=created_t,
+                ):
+                    yield _chunk
                 return
-
-            # 无工具调用：补发缓冲正文后再发 stop
-            # （带 tools 时正文先缓冲，避免同一条消息同时出现 content 与 tool_calls）
-            for _buffered in content_buffer_chunks:
-                yield _build_chunk(msg_id, model, created=created_t, content=_buffered)
-            yield _build_chunk(msg_id, model, created=created_t, finish_reason="stop")
+            else:
+                if server_text:
+                    # 纯服务端工具（深度耗尽）：执行结果即回复
+                    yield _build_chunk(msg_id, model, created=created_t, content=server_text)
+                else:
+                    # 无工具调用：补发缓冲正文后再发 stop
+                    for _buffered in content_buffer_chunks:
+                        yield _build_chunk(msg_id, model, created=created_t, content=_buffered)
+                yield _build_chunk(msg_id, model, created=created_t, finish_reason="stop")
+            if include_usage and last_usage:
+                yield _usage_only_chunk(msg_id, model, created_t, last_usage)
             yield "data: [DONE]\n\n"
+            logger.info("[完成] chat(流式) 客户端 tool_calls=%s 服务端执行=%s usage=%s",
+                        [_tool_call_name(tc) for tc in client_tc or []],
+                        "有" if server_text else "无", trunc(last_usage, 200))
             if last_usage:
                 _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
                 _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
@@ -997,25 +1365,35 @@ async def _stream_response(
                         yield _build_chunk(msg_id, model, created=created_t, content=clean)
 
             yield _build_chunk(msg_id, model, created=created_t, finish_reason="stop")
+            if include_usage and last_usage:
+                yield _usage_only_chunk(msg_id, model, created_t, last_usage)
             yield "data: [DONE]\n\n"
+            logger.info("[完成] chat(流式·无工具) usage=%s", trunc(last_usage, 200))
             if last_usage:
                 _add_usage(model, last_usage.get("promptTokens", 0), last_usage.get("completionTokens", 0))
                 _update_session_tokens(account_id, conv_id, last_usage.get("promptTokens", 0))
 
     except httpx.ReadTimeout:
         # 连接读取超时 — 发送优雅结束
+        logger.warning("[上游错误] chat(流式) 读取超时，提前结束")
         yield _build_chunk(msg_id, model, created=created_t, finish_reason="length")
+        if include_usage and last_usage:
+            yield _usage_only_chunk(msg_id, model, created_t, last_usage)
         yield "data: [DONE]\n\n"
     except MimoApiError as e:
+        logger.error("[上游错误] chat(流式) MiMo HTTP %s: %s", e.status_code, trunc(e.response_body, 300))
         error_data = {"error": {"message": f"MiMo API {e.status_code}: {e.response_body[:200]}",
                                 "type": "upstream_error", "code": e.status_code}}
         yield f"data: {json.dumps(error_data)}\n\n"
+        if include_usage and last_usage:
+            yield _usage_only_chunk(msg_id, model, created_t, last_usage)
         yield "data: [DONE]\n\n"
     except Exception as e:
-        import traceback
-        tb = traceback.format_exc()
-        print(f"=== STREAM ERROR ===\n{tb}")
+        tb = __import__("traceback").format_exc()
+        logger.error("[错误] chat(流式) 异常: %s\n%s", e, tb)
         yield f"data: {json.dumps({'error': {'message': str(e)}})}\n\n"
+        if include_usage and last_usage:
+            yield _usage_only_chunk(msg_id, model, created_t, last_usage)
         yield "data: [DONE]\n\n"
 
 
@@ -1411,7 +1789,7 @@ async def import_curl(request: Request, username: str = Depends(verify_admin)):
 async def _probe_account(client) -> str:
     """无残留探活：临时会话发一条最小消息，成功后立刻删掉该会话。"""
     probe_conv = uuid.uuid4().hex[:32]
-    content, _, _, _ = await client.call_api("hi", False, conversation_id=probe_conv)
+    content, _, _, _, _ = await client.call_api("hi", False, conversation_id=probe_conv)
     try:
         await client.delete_conversations([probe_conv])
     except Exception:
@@ -1435,6 +1813,8 @@ async def _validate_and_save(service_token: str, user_id: str, xiaomichatbot_ph:
                 config_manager.config.mimo_accounts[i] = MimoAccount(
                     service_token=service_token, user_id=user_id,
                     xiaomichatbot_ph=xiaomichatbot_ph,
+                    # 重导入 Cookie 不应清掉已有的续期凭证
+                    pass_token=acc.pass_token, c_user_id=acc.c_user_id,
                     login_time=now, is_valid=True,
                 )
                 existing = True
@@ -1446,11 +1826,14 @@ async def _validate_and_save(service_token: str, user_id: str, xiaomichatbot_ph:
                 login_time=now, is_valid=True,
             ))
         config_manager.save()
+        logger.info("[账号] %s 导入凭证成功 user_id=%s", "更新" if existing else "新增", user_id)
         return {"ok": True, "user_id": user_id, "response": content[:100]}
 
     except MimoApiError as e:
+        logger.warning("[账号] 验证失败 user_id=%s (HTTP %s): %s", user_id, e.status_code, e.response_body[:100])
         return {"ok": False, "error": f"验证失败 (HTTP {e.status_code}): {e.response_body[:100]}"}
     except Exception as e:
+        logger.warning("[账号] 验证失败 user_id=%s: %s", user_id, str(e)[:100])
         return {"ok": False, "error": f"验证失败: {str(e)[:100]}"}
 
 
@@ -1505,6 +1888,7 @@ async def update_config(request: Request, username: str = Depends(verify_admin))
         config_manager.update_config(new_config)
         return {"status": "ok"}
     except Exception as e:
+        logger.error("[Config] 配置更新失败: %s", e)
         raise HTTPException(status_code=400, detail={"error": "invalid"})
 
 
@@ -1525,7 +1909,7 @@ async def test_account_endpoint(request: TestAccountRequest, username: str = Dep
             xiaomichatbot_ph=request.xiaomichatbot_ph
         )
         client = MimoClient(account)
-        content, _, _, _ = await client.call_api("hi", False)
+        content, _, _, _, _ = await client.call_api("hi", False)
         return {"success": True, "response": content}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -1554,7 +1938,7 @@ async def manual_cleanup(username: str = Depends(verify_admin)):
         if not expired:
             return {"ok": True, "msg": "没有过期会话", "deleted": 0}
 
-        print(f"[Cleanup] Found {len(expired)} expired sessions, deleting...")
+        logger.info("[Cleanup] Found %d expired sessions, deleting...", len(expired))
         deleted = 0
         # 按账号分组
         by_account = {}
@@ -1576,12 +1960,42 @@ async def manual_cleanup(username: str = Depends(verify_admin)):
                 if await client.delete_conversations([conv_id]):
                     _remove_session(account_label, conv_id)
                     deleted += 1
-                    print(f"[Cleanup] Deleted: {conv_id[:12]}...")
+                    logger.info("[Cleanup] Deleted: %s...", conv_id[:12])
 
-        print(f"[Cleanup] Done: {deleted}/{len(expired)} deleted")
+        logger.info("[Cleanup] Done: %d/%d deleted", deleted, len(expired))
         return {"ok": True, "msg": f"清理完成: {deleted}/{len(expired)}", "deleted": deleted}
     except Exception as e:
         return {"ok": False, "msg": str(e)}
+
+
+# ─── 日志查看 API（管理页“设置 → 运行日志”面板用） ─────────
+
+@router.get("/api/logs")
+async def get_logs(
+    date: Optional[str] = None,
+    lines: int = 200,
+    username: str = Depends(verify_admin),
+):
+    """查看运行日志。date=YYYY-MM-DD（默认今天），lines=返回末尾行数（10~2000）。"""
+    from .logging_setup import LOG_DIR, LOG_BASENAME, LOG_SUFFIX, KEEP_DAYS
+    available = []
+    if LOG_DIR.exists():
+        available = sorted(
+            p.name[len(LOG_BASENAME) + 1: -len(LOG_SUFFIX)]
+            for p in LOG_DIR.glob(f"{LOG_BASENAME}-*{LOG_SUFFIX}")
+        )
+    if date is None:
+        date = time.strftime("%Y-%m-%d")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise HTTPException(status_code=400, detail={"error": {"message": "invalid date, expect YYYY-MM-DD"}})
+    f = LOG_DIR / f"{LOG_BASENAME}-{date}{LOG_SUFFIX}"
+    n = max(10, min(int(lines), 2000))
+    if not f.exists():
+        return {"file": f.name, "date": date, "available": available,
+                "keep_days": KEEP_DAYS, "lines": []}
+    tail = f.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+    return {"file": f.name, "date": date, "available": available,
+            "keep_days": KEEP_DAYS, "lines": tail}
 
 
 # ─── 模型列表（免鉴权，供管理页面使用） ───────────────────────
@@ -1625,7 +2039,7 @@ def _response_text_config(body: dict) -> dict:
     return {"format": {"type": "text"}}
 
 
-def _json_schema_from_text_config(text_config: dict | None) -> dict | None:
+def _json_schema_from_text_config(text_config: Optional[dict]) -> Optional[dict]:
     """从 text_config 中提取 JSON Schema 字典。"""
     fmt = text_config.get("format") if isinstance(text_config, dict) else None
     if not isinstance(fmt, dict) or fmt.get("type") != "json_schema":
@@ -1640,7 +2054,7 @@ def _json_schema_from_text_config(text_config: dict | None) -> dict | None:
     return None
 
 
-def _response_text_item(text: str, item_id: str | None = None) -> dict:
+def _response_text_item(text: str, item_id: Optional[str] = None) -> dict:
     """构建 OpenAI Responses output_text item。"""
     return {
         "id": item_id or f"msg_{uuid.uuid4().hex[:24]}",
@@ -1655,7 +2069,7 @@ def _response_text_item(text: str, item_id: str | None = None) -> dict:
     }
 
 
-def _response_reasoning_item(summary_text: str, item_id: str | None = None) -> dict:
+def _response_reasoning_item(summary_text: str, item_id: Optional[str] = None) -> dict:
     """构建 reasoning summary item。"""
     return {
         "id": item_id or f"rs_{uuid.uuid4().hex[:24]}",
@@ -1667,7 +2081,7 @@ def _response_reasoning_item(summary_text: str, item_id: str | None = None) -> d
     }
 
 
-def _response_function_call_item(tool_call: dict, call_id: str | None = None) -> dict:
+def _response_function_call_item(tool_call: dict, call_id: Optional[str] = None) -> dict:
     """从 tool_call 构建 function_call item。"""
     fn = tool_call.get("function", {}) if isinstance(tool_call, dict) else {}
     return {
@@ -1682,8 +2096,8 @@ def _response_function_call_item(tool_call: dict, call_id: str | None = None) ->
 
 def _make_response_object(
     response_id: str, model: str, status: str,
-    items: list, usage: dict | None,
-    incomplete_details: dict | None = None,
+    items: list, usage: Optional[dict],
+    incomplete_details: Optional[dict] = None,
 ) -> dict:
     """构建完整的 Response 对象字典。"""
     text_cfg = {"format": {"type": "text"}}
@@ -1733,9 +2147,9 @@ def _make_response_object(
     }
 
 
-def _convert_response_input_to_messages(input_data) -> list[dict]:
+def _convert_response_input_to_messages(input_data) -> List[dict]:
     """将 Responses API input 格式转换为 OpenAI Chat 消息列表。"""
-    messages: list[dict] = []
+    messages: List[dict] = []
     if input_data is None:
         return messages
     items = input_data if isinstance(input_data, list) else [input_data]
@@ -1864,7 +2278,7 @@ def _convert_response_input_to_messages(input_data) -> list[dict]:
     return messages
 
 
-def _normalize_structured_output_text(output_text: str, text_config: dict | None) -> str:
+def _normalize_structured_output_text(output_text: str, text_config: Optional[dict]) -> str:
     """对 structured output (json_object/json_schema) 规范化输出文本。"""
     if not output_text or not isinstance(text_config, dict):
         return output_text
@@ -1898,8 +2312,8 @@ def _normalize_structured_output_text(output_text: str, text_config: dict | None
 
 def _count_response_input_tokens(
     input_value,
-    instructions: str | None = None,
-    tools: list[dict] | None = None,
+    instructions: Optional[str] = None,
+    tools: Optional[List[dict]] = None,
 ) -> int:
     """估算 input tokens：字符数 / 4 的简单启发式方法。"""
     total_chars = 0
@@ -1922,7 +2336,7 @@ def _count_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def _build_response_usage(usage: dict | None) -> dict:
+def _build_response_usage(usage: Optional[dict]) -> dict:
     """将 MiMo usage 转换为 Responses API usage 格式。"""
     usage = usage or {}
     input_tokens = int(usage.get("promptTokens", 0) or usage.get("prompt_tokens", 0) or usage.get("input_tokens", 0) or 0)
@@ -1937,9 +2351,9 @@ def _build_response_usage(usage: dict | None) -> dict:
     }
 
 
-def _extract_output_text(output: list[dict]) -> str:
+def _extract_output_text(output: List[dict]) -> str:
     """从 output items 列表中提取文本内容。"""
-    texts: list[str] = []
+    texts: List[str] = []
     for item in output or []:
         if item.get("type") == "message":
             for content in item.get("content", []) or []:
@@ -1948,9 +2362,9 @@ def _extract_output_text(output: list[dict]) -> str:
     return "".join(texts)
 
 
-def _response_output_from_message(msg: dict) -> list[dict]:
+def _response_output_from_message(msg: dict) -> List[dict]:
     """从 OpenAI chat message 构建 Responses output items。"""
-    output: list[dict] = []
+    output: List[dict] = []
     reasoning = msg.get("reasoning_content", "")
     if reasoning:
         output.append(_response_reasoning_item(reasoning))
@@ -2004,10 +2418,10 @@ async def _do_response_chat(body: dict, account) -> tuple:
         has_system = any(m.get("role") == "system" for m in messages)
         if structured_format == "json_schema":
             schema = _json_schema_from_text_config(text_config)
-            instruction_text = "Please respond with valid JSON matching this schema."
+            instruction_text = "Respond with valid JSON matching this schema."
         else:
             schema = None
-            instruction_text = "Please respond with valid JSON object."
+            instruction_text = "Respond with a valid JSON object."
         sys_instruction = {"role": "system", "content": instruction_text}
         if has_system:
             # 追加到最后一条 system 消息之后
@@ -2050,6 +2464,17 @@ async def _do_response_chat(body: dict, account) -> tuple:
 
     # 构建 tools dict
     tools_dict = [dict(t) if hasattr(t, 'dict') else t for t in tools] if tools else None
+    client_tool_names = set(get_tool_names(tools_dict)) if tools_dict else set()
+    _tc_choice = body.get("tool_choice")
+    if _tc_choice == "none" or (isinstance(_tc_choice, dict) and _tc_choice.get("type") == "none"):
+        tools_dict = None
+        client_tool_names = set()
+    else:
+        # T8：并入 contexts_tool（服务端上下文记录工具），模型可随时调用存取上下文
+        tools_dict = with_contexts_tool(tools_dict)
+
+    # 与 /v1/chat/completions 一致：支持 passthrough 档位（请求指定或全局配置）
+    _passthrough = bool(body.get("passthrough") or config_manager.config.tools_passthrough)
 
     # 构建查询（超长则根据模式裁剪/压缩）
     client = MimoClient(account)
@@ -2059,21 +2484,24 @@ async def _do_response_chat(body: dict, account) -> tuple:
             _, openai_messages = await compress_messages(openai_messages, effective_model, client)
         else:
             openai_messages = truncate_messages(openai_messages)
-    query = build_query_from_messages(openai_messages, tools=tools_dict)
+    query = build_query_from_messages(openai_messages, tools=tools_dict, passthrough=_passthrough)
+    query += _format_server_results_note(
+        _pop_server_results(_conversation_key(openai_messages)))
 
     thinking = False
     try:
-        content, think_content, usage, citations = await client.call_api(
+        content, think_content, usage, citations, native_tool_calls = await client.call_api(
             query, thinking, effective_model, multi_medias
         )
     except MimoApiError as e:
+        logger.error("[上游错误] responses 非流式 MiMo HTTP %s: %s",
+                     e.status_code, trunc(e.response_body, 300))
         raise HTTPException(
             status_code=e.status_code,
             detail={"error": {"message": f"MiMo API: {e.response_body[:200]}"}}
         )
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        logger.exception("[错误] responses 非流式异常: %s", e)
         raise HTTPException(status_code=500, detail={"error": {"message": str(e)}})
 
     # 清理输出
@@ -2104,23 +2532,59 @@ async def _do_response_chat(body: dict, account) -> tuple:
     # 工具调用提取
     tool_names = []
     tool_calls = None
+    _raw_for_marker = content
     if tools_dict:
         tool_names = get_tool_names(tools_dict)
-        result = extract_tool_call(content, tool_names)
-        if result:
-            if result[0]:
-                tool_calls = result[0]
-            if result[1] is not None:
-                content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
+        if native_tool_calls:
+            known = set(tool_names)
+            tool_calls = [normalize_native_tool_call(tc) for tc in native_tool_calls]
+            tool_calls = [tc for tc in tool_calls if tc and _tool_call_name(tc) in known]
+            if tool_calls:
+                logger.info("[工具调用] responses(非流式) 上游原生 toolCalls %d 个: %s",
+                            len(tool_calls), [_tool_call_name(tc) for tc in tool_calls])
+        if not tool_calls:
+            result = extract_tool_call(content, tool_names)
+            if result:
+                if result[0]:
+                    tool_calls = result[0]
+                if result[1] is not None:
+                    content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
 
     # 未命中工具调用时兜底清洗标记残留；命中时 extract_tool_call 已返回清洗后文本，不可再 clean（会抹掉标记）
     if not tool_calls:
         content = clean_tool_text(content)
     content = _strip_tool_name_prefix(content, tool_names)
 
+    # 格式失败反馈（与 /v1/chat/completions 一致）：见过工具标记但没解析出调用 →
+    # 明确告知格式，打断瞎猜循环
+    if tools_dict and not tool_calls and _raw_for_marker and any(
+        mk in _raw_for_marker for mk in TOOL_MARKER_SNIPPETS
+    ):
+        logger.warning("[工具调用] responses(非流式) 检测到工具标记但未解析出调用，已回格式提示")
+        content = (content or "").rstrip() + "\n\n[工具调用未识别，已跳过；如需调用请改用 ```tool_call JSON 格式重发]"
+
+    # T2/T8 工具归属拆分（与 /v1/chat/completions 一致）：
+    # 服务端工具（registry：contexts_tool / list_files / shell）本端执行、结果即回复；
+    # 其余为客户端工具 → function_call item 回传客户端执行
+    server_text = None
     if tool_calls:
+        logger.info("[工具调用] responses(非流式) 待拆分 %d 个: %s",
+                    len(tool_calls), [_tool_call_name(tc) for tc in tool_calls])
+        tool_calls, server_text, _server_results = _execute_tool_calls(tool_calls, client_tool_names)
+        if tool_calls and _server_results:
+            _remember_server_results(_conversation_key(openai_messages), _server_results)
+            server_text = None
+        logger.info("[工具调用] responses(非流式) 拆分结果：客户端 %d 个 %s，服务端结果 %s",
+                    len(tool_calls or []), [_tool_call_name(tc) for tc in tool_calls or []],
+                    "有" if server_text else "无")
+
+    if tool_calls:
+        if server_text:
+            items.append(_response_text_item(server_text))
         for tc in tool_calls:
             items.append(_response_function_call_item(tc))
+    elif server_text:
+        items.append(_response_text_item(server_text))
     elif content:
         normalized = _normalize_structured_output_text(content, text_config)
         items.append(_response_text_item(normalized))
@@ -2154,9 +2618,9 @@ async def _stream_response_events(body: dict, account):
     if structured_format in ("json_object", "json_schema"):
         has_system = any(m.get("role") == "system" for m in messages)
         if structured_format == "json_schema":
-            instruction_text = "Please respond with valid JSON matching this schema."
+            instruction_text = "Respond with valid JSON matching this schema."
         else:
-            instruction_text = "Please respond with valid JSON object."
+            instruction_text = "Respond with a valid JSON object."
         sys_instruction = {"role": "system", "content": instruction_text}
         if has_system:
             for i in range(len(messages) - 1, -1, -1):
@@ -2195,6 +2659,17 @@ async def _stream_response_events(body: dict, account):
                 multi_medias.append(media_obj)
 
     tools_dict = [dict(t) if hasattr(t, 'dict') else t for t in tools] if tools else None
+    client_tool_names = set(get_tool_names(tools_dict)) if tools_dict else set()
+    _tc_choice = body.get("tool_choice")
+    if _tc_choice == "none" or (isinstance(_tc_choice, dict) and _tc_choice.get("type") == "none"):
+        tools_dict = None
+        client_tool_names = set()
+    else:
+        # T8：并入 contexts_tool（服务端上下文记录工具），模型可随时调用存取上下文
+        tools_dict = with_contexts_tool(tools_dict)
+
+    # 与 _do_response_chat / chat_completions 一致：支持 passthrough 档位
+    _passthrough = bool(body.get("passthrough") or config_manager.config.tools_passthrough)
 
     # 构建查询（超长则根据模式裁剪/压缩）— 与 _do_response_chat 保持一致
     client = MimoClient(account)
@@ -2204,7 +2679,9 @@ async def _stream_response_events(body: dict, account):
             _, openai_messages = await compress_messages(openai_messages, effective_model, client)
         else:
             openai_messages = truncate_messages(openai_messages)
-    query = build_query_from_messages(openai_messages, tools=tools_dict)
+    query = build_query_from_messages(openai_messages, tools=tools_dict, passthrough=_passthrough)
+    query += _format_server_results_note(
+        _pop_server_results(_conversation_key(openai_messages)))
     thinking = False
 
     response_id = body.get("_response_id") or _gen_response_id()
@@ -2223,17 +2700,17 @@ async def _stream_response_events(body: dict, account):
     yield {"type": "response.created", "response": dict(init_payload)}
     yield {"type": "response.in_progress", "response": dict(init_payload)}
 
-    reasoning_parts: list[str] = []
+    reasoning_parts: List[str] = []
     api_usage: dict = {}  # 收集API返回的准确usage数据
-    text_parts: list[str] = []
+    text_parts: List[str] = []
     reasoning_item_id = f"rs_{uuid.uuid4().hex[:24]}"
     message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
-    output_started: set[str] = set()
-    output_indices: dict[str, int] = {}
+    output_started: Set[str] = set()
+    output_indices: Dict[str, int] = {}
     content_started = False
-    tool_calls_map: dict[int, dict] = {}
+    tool_calls_map: Dict[int, dict] = {}
 
-    def _start_output_item(item: dict) -> tuple[int, dict | None]:
+    def _start_output_item(item: dict) -> Optional[Tuple[int, dict]]:
         item_id = item.get("id") or f"out_{len(output_indices)}"
         if item_id not in output_indices:
             output_indices[item_id] = len(output_indices)
@@ -2253,22 +2730,148 @@ async def _stream_response_events(body: dict, account):
 
     try:
         if has_tools:
-            # 有工具定义：使用 StreamSieve
+            # 有工具定义：与 /v1/chat/completions 一致 —— 筛分实时分离正文与工具调用；
+            # 工具调用命中前正文实时流出、命中后缓冲（命中则丢弃）；
+            # T2/T8：服务端工具（registry：contexts_tool 等）本端执行、结果即正文，
+            # 客户端工具发 function_call item 回传客户端执行。
             tool_names = get_tool_names(tools_dict)
             sieve = StreamSieve(
                 mode='tool_call',
                 parse_fn=lambda text: extract_tool_call(text, tool_names),
             )
+            collected_tool_calls: List[dict] = []
+            server_tool_calls: List[str] = []
+            buffered_texts: List[str] = []
+            saw_marker = False
             in_think = False
             buffer = ""
 
-            async for sse_data in stream_chat(client, query, thinking, effective_model, multi_medias):
-                if sse_data.get("type") == "usage":
+            def _text_events(clean: str, force: bool = False) -> List[dict]:
+                """模型正文事件：工具调用命中前实时流出，命中后缓冲（命中则丢弃）。
+
+                force=True 用于服务端工具结果 / 格式失败反馈（始终作为正文输出）。
+                """
+                nonlocal content_started
+                evs: List[dict] = []
+                if not clean:
+                    return evs
+                if collected_tool_calls and not force:
+                    buffered_texts.append(clean)
+                    return evs
+                text_parts.append(clean)
+                if not content_started:
+                    content_started = True
+                    item = _response_text_item("", message_item_id)
+                    oi, start_evt = _start_output_item(item)
+                    if start_evt:
+                        evs.append(start_evt)
+                    evs.append({
+                        "type": "response.content_part.added",
+                        "item_id": message_item_id,
+                        "output_index": oi,
+                        "content_index": 0,
+                        "part": item["content"][0],
+                    })
+                evs.append({
+                    "type": "response.output_text.delta",
+                    "item_id": message_item_id,
+                    "output_index": output_indices.get(message_item_id, 0),
+                    "content_index": 0,
+                    "delta": clean,
+                })
+                return evs
+
+            def _reasoning_events(safe: str) -> List[dict]:
+                evs: List[dict] = []
+                if not safe:
+                    return evs
+                reasoning_parts.append(safe)
+                item = _response_reasoning_item("", reasoning_item_id)
+                oi, start_evt = _start_output_item(item)
+                if start_evt:
+                    evs.append(start_evt)
+                evs.append({
+                    "type": "response.reasoning_text.delta",
+                    "item_id": reasoning_item_id,
+                    "output_index": output_indices.get(reasoning_item_id, 0),
+                    "content_index": 0,
+                    "delta": safe,
+                })
+                return evs
+
+            def _tool_events(tc_list: List[dict]) -> List[dict]:
+                """工具调用事件：服务端工具本端执行，客户端工具发 function_call item。"""
+                evs: List[dict] = []
+                logger.info("[工具调用] responses(流式) 待拆分 %d 个: %s",
+                            len(tc_list or []), [_tool_call_name(tc0) for tc0 in tc_list or []])
+                client_tcs, server_text, server_results = _execute_tool_calls(tc_list, client_tool_names)
+                if client_tcs and server_results:
+                    # 混合调用：服务端结果暂存，下一轮请求回灌
+                    _remember_server_results(_conversation_key(openai_messages), server_results)
+                    server_text = None
+                logger.info("[工具调用] responses(流式) 拆分结果：客户端 %d 个 %s，服务端结果 %s",
+                            len(client_tcs or []), [_tool_call_name(tc0) for tc0 in client_tcs or []],
+                            "有" if server_text else "无")
+                if server_text:
+                    for tc0 in tc_list or []:
+                        server_tool_calls.append(_tool_call_name(tc0))
+                    evs.extend(_text_events(server_text, force=True))
+                for tc in client_tcs or []:
+                    collected_tool_calls.append(tc)
+                    fc_item = _response_function_call_item(tc)
+                    fc_id = fc_item["id"]
+                    tool_calls_map[len(tool_calls_map)] = {
+                        "id": fc_id,
+                        "call_id": fc_item.get("call_id", fc_id),
+                        "name": tc.get("function", {}).get("name", ""),
+                        "arguments": tc.get("function", {}).get("arguments", "{}"),
+                        "status": "completed",
+                    }
+                    added_item = {k: v for k, v in fc_item.items() if k != "arguments"}
+                    oi, start_evt = _start_output_item(added_item)
+                    if start_evt:
+                        evs.append(start_evt)
+                    evs.append({
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": fc_id,
+                        "output_index": oi,
+                        "delta": fc_item.get("arguments", "{}"),
+                    })
+                return evs
+
+            def _route(ev) -> List[dict]:
+                if ev.type == 'text':
+                    return _text_events(_clean_response_text(ev.data, tool_names))
+                if ev.type == 'tool_calls':
+                    return _tool_events(ev.data)
+                return []
+
+            native_seen = False
+            async for sse_data in stream_chat(
+                client, query, thinking, effective_model, multi_medias,
+                stop_on_tool_calls=set(tool_names),
+            ):
+                stype = sse_data.get("type")
+                if stype == "usage":
                     api_usage = sse_data
+                    continue
+                if stype == "tool_results":
+                    continue
+                if stype == "tool_calls":
+                    known = set(tool_names)
+                    _calls = [normalize_native_tool_call(tc) for tc in sse_data.get("data") or []]
+                    _calls = [tc for tc in _calls if tc and _tool_call_name(tc) in known]
+                    if _calls:
+                        native_seen = True
+                        for e in _tool_events(_calls):
+                            yield e
                     continue
                 chunk = sse_data.get("content", "")
                 if not chunk:
                     continue
+
+                if not saw_marker and any(mk in chunk for mk in TOOL_MARKER_SNIPPETS):
+                    saw_marker = True
 
                 buffer += chunk.replace("\x00", "")
 
@@ -2279,30 +2882,8 @@ async def _stream_response_events(body: dict, account):
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
                                 for ev in sieve.feed(safe):
-                                    if ev.type == 'text':
-                                        clean = _clean_response_text(ev.data, tool_names)
-                                        if clean:
-                                            text_parts.append(clean)
-                                            if not content_started:
-                                                content_started = True
-                                                item = _response_text_item("", message_item_id)
-                                                oi, start_evt = _start_output_item(item)
-                                                if start_evt:
-                                                    yield start_evt
-                                                yield {
-                                                    "type": "response.content_part.added",
-                                                    "item_id": message_item_id,
-                                                    "output_index": oi,
-                                                    "content_index": 0,
-                                                    "part": item["content"][0],
-                                                }
-                                            yield {
-                                                "type": "response.output_text.delta",
-                                                "item_id": message_item_id,
-                                                "output_index": output_indices.get(message_item_id, 0),
-                                                "content_index": 0,
-                                                "delta": clean,
-                                            }
+                                    for e in _route(ev):
+                                        yield e
                             in_think = True
                             buffer = buffer[idx + len(THINK_OPEN):]
                             continue
@@ -2310,55 +2891,8 @@ async def _stream_response_events(body: dict, account):
                         safe, keep = _safe_flush(buffer)
                         if safe:
                             for ev in sieve.feed(safe):
-                                if ev.type == 'text':
-                                    clean = _clean_response_text(ev.data, tool_names)
-                                    if clean:
-                                        text_parts.append(clean)
-                                        if not content_started:
-                                            content_started = True
-                                            item = _response_text_item("", message_item_id)
-                                            oi, start_evt = _start_output_item(item)
-                                            if start_evt:
-                                                yield start_evt
-                                            yield {
-                                                "type": "response.content_part.added",
-                                                "item_id": message_item_id,
-                                                "output_index": oi,
-                                                "content_index": 0,
-                                                "part": item["content"][0],
-                                            }
-                                        yield {
-                                            "type": "response.output_text.delta",
-                                            "item_id": message_item_id,
-                                            "output_index": output_indices.get(message_item_id, 0),
-                                            "content_index": 0,
-                                            "delta": clean,
-                                        }
-                                elif ev.type == 'tool_calls':
-                                    for tc in ev.data:
-                                        idx = len(tool_calls_map)
-                                        fc_item = _response_function_call_item(tc)
-                                        fc_id = fc_item["id"]
-                                        tool_calls_map[idx] = {
-                                            "id": fc_id,
-                                            "call_id": fc_item.get("call_id", fc_id),
-                                            "name": tc.get("function", {}).get("name", ""),
-                                            "arguments": tc.get("function", {}).get("arguments", "{}"),
-                                            "status": "completed",
-                                        }
-                                        # output_item.added 不预填 arguments
-                                        added_item = {k: v for k, v in fc_item.items() if k != "arguments"}
-                                        oi, start_evt = _start_output_item(added_item)
-                                        if start_evt:
-                                            yield start_evt
-                                        # 始终通过 delta 传递参数
-                                        args_str = fc_item.get("arguments", "{}")
-                                        yield {
-                                            "type": "response.function_call_arguments.delta",
-                                            "item_id": fc_id,
-                                            "output_index": oi,
-                                            "delta": args_str,
-                                        }
+                                for e in _route(ev):
+                                    yield e
                         buffer = keep
                         break
                     else:
@@ -2366,120 +2900,37 @@ async def _stream_response_events(body: dict, account):
                         if idx != -1:
                             safe, keep = _safe_flush(buffer[:idx])
                             if safe:
-                                reasoning_parts.append(safe)
-                                if len(reasoning_parts) == len(safe) == len(safe):
-                                    pass
-                                item = _response_reasoning_item("", reasoning_item_id)
-                                oi, start_evt = _start_output_item(item)
-                                if start_evt:
-                                    yield start_evt
-                                yield {
-                                    "type": "response.reasoning_text.delta",
-                                    "item_id": reasoning_item_id,
-                                    "output_index": output_indices.get(reasoning_item_id, 0),
-                                    "content_index": 0,
-                                    "delta": safe,
-                                }
+                                for e in _reasoning_events(safe):
+                                    yield e
                             in_think = False
                             buffer = buffer[idx + len(THINK_CLOSE):]
                             continue
 
                         safe, keep = _safe_flush(buffer)
                         if safe:
-                            reasoning_parts.append(safe)
-                            if len(reasoning_parts) == len(safe):
-                                item = _response_reasoning_item("", reasoning_item_id)
-                                oi, start_evt = _start_output_item(item)
-                                if start_evt:
-                                    yield start_evt
-                            yield {
-                                "type": "response.reasoning_text.delta",
-                                "item_id": reasoning_item_id,
-                                "output_index": output_indices.get(reasoning_item_id, 0),
-                                "content_index": 0,
-                                "delta": safe,
-                            }
+                            for e in _reasoning_events(safe):
+                                yield e
                         buffer = keep
                         break
 
-            # Flush buffer
+            # 收尾：buffer / sieve 残留
             if buffer and not in_think:
                 for ev in sieve.feed(buffer):
-                    if ev.type == 'text':
-                        clean = _clean_response_text(ev.data, tool_names)
-                        if clean:
-                            text_parts.append(clean)
-                            if not content_started:
-                                content_started = True
-                                item = _response_text_item("", message_item_id)
-                                oi, start_evt = _start_output_item(item)
-                                if start_evt:
-                                    yield start_evt
-                                yield {
-                                    "type": "response.content_part.added",
-                                    "item_id": message_item_id,
-                                    "output_index": oi,
-                                    "content_index": 0,
-                                    "part": item["content"][0],
-                                }
-                            yield {
-                                "type": "response.output_text.delta",
-                                "item_id": message_item_id,
-                                "output_index": output_indices.get(message_item_id, 0),
-                                "content_index": 0,
-                                "delta": clean,
-                            }
-
+                    for e in _route(ev):
+                        yield e
             for ev in sieve.flush():
-                if ev.type == 'text':
-                    clean = _clean_response_text(ev.data, tool_names)
-                    if clean:
-                        text_parts.append(clean)
-                        if not content_started:
-                            content_started = True
-                            item = _response_text_item("", message_item_id)
-                            oi, start_evt = _start_output_item(item)
-                            if start_evt:
-                                yield start_evt
-                            yield {
-                                "type": "response.content_part.added",
-                                "item_id": message_item_id,
-                                "output_index": oi,
-                                "content_index": 0,
-                                "part": item["content"][0],
-                            }
-                        yield {
-                            "type": "response.output_text.delta",
-                            "item_id": message_item_id,
-                            "output_index": output_indices.get(message_item_id, 0),
-                            "content_index": 0,
-                            "delta": clean,
-                        }
-                elif ev.type == 'tool_calls':
-                    for tc in ev.data:
-                        idx = len(tool_calls_map)
-                        fc_item = _response_function_call_item(tc)
-                        fc_id = fc_item["id"]
-                        tool_calls_map[idx] = {
-                            "id": fc_id,
-                            "call_id": fc_item.get("call_id", fc_id),
-                            "name": tc.get("function", {}).get("name", ""),
-                            "arguments": tc.get("function", {}).get("arguments", "{}"),
-                            "status": "completed",
-                        }
-                        # output_item.added 不预填 arguments
-                        added_item = {k: v for k, v in fc_item.items() if k != "arguments"}
-                        oi, start_evt = _start_output_item(added_item)
-                        if start_evt:
-                            yield start_evt
-                        # 始终通过 delta 传递参数
-                        args_str = fc_item.get("arguments", "{}")
-                        yield {
-                            "type": "response.function_call_arguments.delta",
-                            "item_id": fc_id,
-                            "output_index": oi,
-                            "delta": args_str,
-                        }
+                for e in _route(ev):
+                    yield e
+
+            # 格式失败反馈（与 /v1/chat/completions 一致）：
+            # 见过工具标记但没解析出调用 → 明确告知格式，打断瞎猜循环
+            if not collected_tool_calls and not server_tool_calls and saw_marker and not native_seen:
+                logger.warning("[工具调用] responses(流式) 检测到工具标记但未解析出调用，已回格式提示")
+                for e in _text_events(
+                    "\n\n[工具调用未识别，已跳过；如需调用请改用 ```tool_call JSON 格式重发]",
+                    force=True,
+                ):
+                    yield e
 
         else:
             # 无工具：简单流式
@@ -2633,7 +3084,7 @@ async def _stream_response_events(body: dict, account):
 
         # ─── 完成事件 ─────────────────────────────────────
         # 构建 output items
-        output_by_id: dict[str, dict] = {}
+        output_by_id: Dict[str, dict] = {}
         if reasoning_parts:
             output_by_id[reasoning_item_id] = _response_reasoning_item("".join(reasoning_parts), reasoning_item_id)
         full_text = _normalize_structured_output_text("".join(text_parts), text_config) if text_parts else ""
@@ -2726,6 +3177,16 @@ async def _stream_response_events(body: dict, account):
                 "total_tokens": approx_prompt + approx_completion,
             }
 
+        # 与 chat 流式一致：落盘用量统计（此前 responses 流式漏记）
+        try:
+            _add_usage(model, completion_record["input_tokens"], completion_record["output_tokens"])
+        except Exception as _e:
+            logger.warning("用量统计写入失败: %s", _e)
+
+        logger.info("[完成] responses(流式) text=%d字 reasoning=%d字 tool_calls=%s usage=%s",
+                    len(full_text or ""), len("".join(reasoning_parts)),
+                    [tc["name"] for tc in tool_calls_map.values()], trunc(completion_record, 200))
+
         completed_payload = dict(init_payload)
         completed_payload["status"] = "completed"
         completed_payload["completed_at"] = int(time.time())
@@ -2736,16 +3197,19 @@ async def _stream_response_events(body: dict, account):
         yield {"type": "response.completed", "response": completed_payload}
 
     except MimoApiError as e:
+        logger.error("[上游错误] responses(流式) MiMo HTTP %s: %s", e.status_code, trunc(e.response_body, 300))
         failed_payload = dict(init_payload)
         failed_payload["status"] = "failed"
         failed_payload["error"] = {"message": f"MiMo API {e.status_code}: {e.response_body[:200]}", "type": "server_error"}
         yield {"type": "response.failed", "response": failed_payload}
     except httpx.ReadTimeout:
+        logger.warning("[上游错误] responses(流式) 读取超时")
         failed_payload = dict(init_payload)
         failed_payload["status"] = "incomplete"
         failed_payload["incomplete_details"] = {"reason": "max_output_tokens"}
         yield {"type": "response.incomplete", "response": failed_payload}
     except Exception as e:
+        logger.exception("[错误] responses(流式) 异常: %s", e)
         failed_payload = dict(init_payload)
         failed_payload["status"] = "failed"
         failed_payload["error"] = {"message": str(e)[:500], "type": "server_error"}
@@ -2775,7 +3239,19 @@ async def create_response(
     stream = body.get("stream", False)
     body["_response_id"] = _gen_response_id()
 
-    account = config_manager.get_next_account()
+    # 请求详录（参数一览）
+    _input = body.get("input", [])
+    logger.info("[请求] responses model=%s input=%d项 stream=%s tools=%d tool_choice=%s "
+                "text.format=%s previous_response_id=%s",
+                body.get("model"), len(_input) if isinstance(_input, list) else 1, stream,
+                len(body.get("tools") or []), body.get("tool_choice"),
+                (_response_text_config(body).get("format") or {}).get("type"),
+                body.get("previous_response_id"))
+
+    # T4 对话→账号粘性绑定：同一会话链（conversation / previous_response_id）
+    # 固定用同一账号；新链绑到当前负载最低账号。
+    _conv_key = body.get("conversation") or body.get("previous_response_id") or None
+    account = config_manager.get_account_for_conversation(_conv_key)
     if not account:
         raise HTTPException(status_code=503, detail={"error": {"message": "no mimo account"}})
 

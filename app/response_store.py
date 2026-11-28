@@ -44,7 +44,8 @@ def save_response_record(record: dict) -> None:
         _save(data)
 
 
-def update_response_record(response_id: str, updater) -> dict | None:
+def update_response_record(response_id: str, updater) -> Optional[dict]:
+    """更新记录。updater 可为 dict（整体替换）或 callable（拿到副本返回新记录）。"""
     if not response_id:
         return None
     with _LOCK:
@@ -52,7 +53,13 @@ def update_response_record(response_id: str, updater) -> dict | None:
         record = data.get(response_id)
         if not isinstance(record, dict):
             return None
-        updated = updater(dict(record))
+        if isinstance(updater, dict):
+            updated = updater
+        elif callable(updater):
+            updated = updater(dict(record))
+        else:
+            logger.error("[ResponseStore] update_response_record: 非法 updater 类型 %s", type(updater).__name__)
+            return record
         if not isinstance(updated, dict):
             return record
         data[response_id] = updated
@@ -60,7 +67,7 @@ def update_response_record(response_id: str, updater) -> dict | None:
         return updated
 
 
-def get_response_record(response_id: str) -> dict | None:
+def get_response_record(response_id: str) -> Optional[dict]:
     if not response_id:
         return None
     with _LOCK:

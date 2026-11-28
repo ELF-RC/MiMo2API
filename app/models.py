@@ -10,6 +10,7 @@ class OpenAIMessage(BaseModel):
     content: Optional[Any] = None  # str or List[Dict] for multimodal
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
+    name: Optional[str] = None  # role=tool 时的工具名（OpenAI 兼容字段）
 
 
 class OpenAITool(BaseModel):
@@ -30,6 +31,22 @@ class OpenAIRequest(BaseModel):
     tool_choice: Optional[Any] = None
     passthrough: bool = False
     audio: Optional[Dict[str, Any]] = None
+    # ── OpenAI 标准参数（接住以兼容各类客户端；能映射的映射，不支持的优雅忽略）──
+    max_completion_tokens: Optional[int] = None   # 新名字，等价 max_tokens
+    top_p: Optional[float] = None
+    n: Optional[int] = None
+    stop: Optional[Any] = None
+    seed: Optional[int] = None
+    response_format: Optional[Dict[str, Any]] = None
+    stream_options: Optional[Dict[str, Any]] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    logit_bias: Optional[Dict[str, float]] = None
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = None
+    parallel_tool_calls: Optional[bool] = None
+    user: Optional[str] = None
+    service_tier: Optional[str] = None
 
 
 class OpenAIDelta(BaseModel):
@@ -39,6 +56,7 @@ class OpenAIDelta(BaseModel):
     reasoning: Optional[str] = Field(None, description="深度思考内容 (OpenAI o1 格式)")
     reasoning_content: Optional[str] = Field(None, description="深度思考内容 (DeepSeek 格式)")
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    logprobs: Optional[Any] = None
 
 
 class OpenAIChoice(BaseModel):
@@ -46,6 +64,7 @@ class OpenAIChoice(BaseModel):
     index: int
     message: Optional[OpenAIMessage] = None
     delta: Optional[OpenAIDelta] = None
+    logprobs: Optional[Any] = None
     finish_reason: Optional[str] = None
 
 
@@ -54,6 +73,8 @@ class OpenAIUsage(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    prompt_tokens_details: Optional[Dict[str, Any]] = None
+    completion_tokens_details: Optional[Dict[str, Any]] = None
 
 
 class OpenAIResponse(BaseModel):
@@ -64,6 +85,7 @@ class OpenAIResponse(BaseModel):
     model: str
     choices: List[OpenAIChoice]
     usage: Optional[OpenAIUsage] = None
+    system_fingerprint: Optional[str] = None
 
 
 class ParseCurlRequest(BaseModel):
