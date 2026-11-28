@@ -9,6 +9,10 @@
 
 import os
 from types import SimpleNamespace
+from .logging_setup import get_logger
+from .summary_model import summarize
+
+logger = get_logger("context_compressor")
 
 MAX_QUERY_CHARS = int(os.getenv("MIMO_MAX_QUERY_CHARS", "1048576"))
 COMPRESS_THRESHOLD = 0.80  # 80% 触发
@@ -101,9 +105,9 @@ def truncate_messages(messages):
         return messages
 
     result = head + tail
-    print(
-        f"[ContextCompressor:truncation] {len(messages)} 条 → {len(result)} 条 "
-        f"(丢弃 {len(middle)} 条 middle)"
+    logger.info(
+        "[压缩] 模式=truncation 原 %d 条(约 %d 字) → 压缩后 %d 条(约 %d 字)，丢弃 middle %d 条",
+        len(messages), estimate_chars(messages), len(result), estimate_chars(result), len(middle)
     )
     return result
 
@@ -126,13 +130,13 @@ def build_summary_prompt(messages):
     conversation_text = "\n".join(lines)
 
     return (
-        "请将以下对话历史压缩为一段简洁的中文摘要，保留关键信息：\n"
-        "- 已完成的任务和决策\n"
+        "把以下对话历史压缩为简洁的中文摘要（条目式），保留：\n"
+        "- 已完成的任务与决策\n"
         "- 待解决的问题\n"
-        "- 用户偏好和重要上下文\n"
-        "- 关键数据和结论\n\n"
-        f"对话历史：\n{conversation_text}\n\n"
-        "摘要（中文）："
+        "- 用户偏好与重要上下文\n"
+        "- 关键数据与结论\n"
+        "只输出摘要本身。\n\n"
+        f"对话历史：\n{conversation_text}\n\n摘要："
     )
 
 
@@ -141,24 +145,42 @@ async def compress_messages(messages, model, client):
     模式 2：三段式 LLM 摘要。
     调 LLM 将 middle 压缩为结构化摘要。
 
+    【AI 工具适配】Operit/CherryStudio 等客户端会自行注入摘要块压缩上下文。
+    此处识别该摘要块，若已压缩且尚不过长，则不再重复压缩（避免双重有损）。
+
     Returns:
         (summary_text, compressed_messages) — 压缩后的摘要和消息列表。
         如果不需要压缩或失败，返回 (None, 原消息列表)。
     """
+    # 适配：客户端已注入摘要块（Operit/CherryStudio）→ 尊重其压缩，仅在仍超长时兜底再压
+    try:
+        from .context_manager import detect_client_summary, total_tokens, WINDOW_TOKENS
+        if detect_client_summary(messages) and total_tokens(messages) <= int(WINDOW_TOKENS * 0.9):
+            logger.info("[压缩] 检测到客户端摘要块，跳过二次压缩（避免双重压缩）")
+            return None, messages
+    except Exception:
+        pass
+
     head, middle, tail = split_messages(messages)
 
     if not middle:
         return None, messages
 
     prompt = build_summary_prompt(middle)
+    try:
+        from .context_manager import total_tokens as _total_tokens
+        _tok_before = _total_tokens(messages)
+    except Exception:
+        _tok_before = estimate_chars(messages)
 
     try:
-        content, _, _, _ = await client.call_api(prompt, False, model)
+        content = await summarize(prompt, model, client)
     except Exception as e:
-        print(f"[ContextCompressor:compress] 摘要调用失败，回退到截断: {e}")
+        logger.warning("[压缩] 摘要调用失败，回退到截断: %s", e)
         return None, truncate_messages(messages)
 
     if not content:
+        logger.warning("[压缩] 摘要返回空，回退到截断")
         return None, truncate_messages(messages)
 
     summary_msg = SimpleNamespace(
@@ -167,8 +189,14 @@ async def compress_messages(messages, model, client):
     )
 
     compressed = head + [summary_msg] + tail
-    print(
-        f"[ContextCompressor:compress] {len(messages)} 条 → {len(compressed)} 条 "
-        f"(middle {len(middle)} 条 → 摘要)"
+    try:
+        from .context_manager import total_tokens as _total_tokens
+        _tok_after = _total_tokens(compressed)
+    except Exception:
+        _tok_after = estimate_chars(compressed)
+    logger.info(
+        "[压缩] 模式=compress(LLM 摘要) 原 %d 条/token≈%d → 压缩后 %d 条/token≈%d "
+        "(middle %d 条 → 摘要 %d 字)",
+        len(messages), _tok_before, len(compressed), _tok_after, len(middle), len(content)
     )
     return content, compressed

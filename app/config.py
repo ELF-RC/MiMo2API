@@ -120,6 +120,10 @@ class Config:
     models: List[str] = None
     tools_passthrough: bool = DEFAULT_TOOLS_PASSTHROUGH
     compression_mode: str = DEFAULT_COMPRESSION_MODE
+    # 滚动摘要用的对话模型（OpenAI 兼容）。留空则默认用 MiMo 本身。
+    summary_api_url: str = ""
+    summary_api_key: str = ""
+    summary_model: str = ""
 
     def __post_init__(self):
         if self.mimo_accounts is None:
@@ -136,6 +140,9 @@ class Config:
             "tools_passthrough": self.tools_passthrough,
             "compression_mode": self.compression_mode,
             "models": self.models,
+            "summary_api_url": self.summary_api_url,
+            "summary_model": self.summary_model,
+            "summary_api_key": "***" if self.summary_api_key else "",
         }
 
     def to_save_dict(self, box: SecretBox) -> dict:
@@ -146,6 +153,9 @@ class Config:
             "tools_passthrough": self.tools_passthrough,
             "compression_mode": self.compression_mode,
             "models": self.models,
+            "summary_api_url": self.summary_api_url,
+            "summary_model": self.summary_model,
+            "summary_api_key": box.encrypt(self.summary_api_key),
         }
 
 
@@ -154,6 +164,8 @@ def _decrypt_account(raw: dict, box: SecretBox) -> MimoAccount:
         service_token=box.decrypt(raw.get("service_token", "")),
         user_id=box.decrypt(raw.get("user_id", "")),
         xiaomichatbot_ph=box.decrypt(raw.get("xiaomichatbot_ph", "")),
+        pass_token=box.decrypt(raw.get("pass_token", "")),
+        c_user_id=box.decrypt(raw.get("c_user_id", "")),
         login_time=raw.get("login_time", ""),
         last_test=raw.get("last_test", ""),
         is_valid=bool(raw.get("is_valid", False)),
