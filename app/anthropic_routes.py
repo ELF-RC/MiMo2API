@@ -42,13 +42,16 @@ from .batch import init_batch_storage as _anthropic_init_batch_storage
 from .mimo_client import MimoClient, MimoApiError, stream_chat
 from .config import config_manager
 from .models import OpenAIMessage
-from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo
-from .tool_call import extract_tool_call, get_tool_names, clean_tool_text
+from .utils import build_query_from_messages, build_chunked_queries, extract_medias_from_messages, upload_media_to_mimo, upload_text_file_to_mimo, claim_delivered, release_delivered, get_delivered, release_if_silent
+from .tool_call import (extract_tool_call, get_tool_names, clean_tool_text,
+                        normalize_native_tool_call)
 from .context_compressor import compress_messages, truncate_messages, should_compress
 from .session_store import (
     get_or_create_session as _get_or_create_session,
+    find_session_across_accounts as _find_session_across_accounts,
     update_tokens as _update_session_tokens,
     update_fingerprint as _update_session_fingerprint,
+    remove_session as _remove_session,
 )
 from .usage_store import add_usage as _add_usage
 from .routes import (
@@ -56,6 +59,9 @@ from .routes import (
     _strip_tool_name_prefix, _strip_mimo_prefix, _safe_flush,
     validate_api_key,
 )
+from .logging_setup import get_logger
+
+logger = get_logger("anthropic_routes")
 
 router = APIRouter()
 
@@ -232,6 +238,7 @@ async def _anthropic_stream_think_wrapper(
     model: str,
     msg_id: str,
     tool_names: list = None,
+    on_native_tool_calls=None,
 ) -> AsyncIterator[str]:
     """
     将 MiMo 的流式事件（含 <think> 标签 + 可能含 TOOL_CALL）实时转换为 Anthropic SSE 事件。
@@ -299,9 +306,21 @@ async def _anthropic_stream_think_wrapper(
 
     api_usage = {}
     async for ev in mimo_stream:
-        if ev.get("type") == "usage":
+        etype = ev.get("type")
+        if etype == "usage":
             api_usage = ev
             continue
+        if etype == "tool_results":
+            continue
+        if etype == "tool_calls":
+            known = set(tool_names or [])
+            for _tc in ev.get("data") or []:
+                _norm = normalize_native_tool_call(_tc)
+                if _norm and (not known or _norm["function"]["name"] in known):
+                    collected_tool_calls.append(_norm)
+            if on_native_tool_calls:
+                on_native_tool_calls()
+            break
         chunk = ev.get("content", "")
         if not chunk:
             continue
@@ -361,6 +380,14 @@ async def _anthropic_stream_think_wrapper(
                     yield _make_thinking_delta(st.think_index, safe)
                 st.buf = keep
                 break
+
+    # 原生 toolCalls 命中后提前 break：主动关闭上游 SSE，避免继续执行未知工具
+    _aclose = getattr(mimo_stream, "aclose", None)
+    if _aclose:
+        try:
+            await _aclose()
+        except Exception:
+            pass
 
     # --- 流结束：处理剩余 buffer ---
     if st.buf:
@@ -453,13 +480,29 @@ async def anthropic_messages(
     model = _resolve_anthropic_model(model)  # Anthropic 别名映射
     msg_id = _make_msg_id()
 
+    # 请求详录（参数一览）
+    logger.info("[请求] anthropic.messages model=%s(%s) input=%d项 stream=%s tools=%d "
+                "thinking=%s",
+                body.get("model"), model,
+                len(body.get("messages") or []), stream,
+                len(body.get("tools") or []),
+                (body.get("thinking") or {}).get("type") if isinstance(body.get("thinking"), dict) else None)
+
     # ── 转换格式：Anthropic → OpenAI ──
     openai_body = _anthropic_convert_request(body)
     openai_messages = openai_body.get("messages", [])
     openai_tools = openai_body.get("tools", None)
 
     # ── 获取账号 ──
-    account = config_manager.get_next_account()
+    # 与 /v1/chat/completions 一致（T4）：对话→账号粘性绑定。此前用轮询 get_next_account，
+    # 多账号时同一对话跨请求漂移到不同账号，MiMo 会话续接失效、上下文丢失。
+    _existing = _find_session_across_accounts(msgs_as_objects, model)
+    if _existing:
+        _owner_uid, _hint_conv = _existing
+        config_manager.bind_conversation(_hint_conv, _owner_uid)
+        account = config_manager.get_account_for_conversation(_hint_conv)
+    else:
+        account = config_manager.get_account_for_conversation(None)
     if not account:
         raise HTTPException(
             status_code=503,
@@ -507,7 +550,7 @@ async def anthropic_messages(
                             "type": "image"
                         })
                 except Exception as e:
-                    print(f"[Anthropic] failed to download image URL {url}: {e}")
+                    logger.warning("[Anthropic] failed to download image URL %s: %s", url, e)
 
     # 上传到 MiMo CDN
     multi_medias = []
@@ -532,6 +575,10 @@ async def anthropic_messages(
         account.user_id, msgs_as_objects, model,
     )
 
+    # ── 投递去重：快照+抢占（无 await 间隙；失败路径 release 还原）──
+    pre_delivered = get_delivered(conv_id)
+    claimed_fps = claim_delivered(conv_id, msgs_as_objects)
+
     # 续接会话时只发增量消息（MiMo 服务端已有 conversationId 上下文）
     # 新会话时构建全量 query，超长则根据模式裁剪或压缩
     client = MimoClient(account)
@@ -549,13 +596,13 @@ async def anthropic_messages(
         for warmup_query in chunks[:-1]:
             try:
                 await client.call_api(warmup_query, False, model, conversation_id=conv_id)
-                print(f"[QueryGuard] Sent warmup chunk ({len(warmup_query)} chars) to conv {conv_id[:8]}")
+                logger.info("[QueryGuard] Sent warmup chunk (%d chars) to conv %s", len(warmup_query), conv_id[:8])
             except Exception as e:
-                print(f"[QueryGuard] Warmup chunk failed: {e}")
+                logger.error("[QueryGuard] Warmup chunk failed: %s", e)
     else:
         query = build_query_from_messages(
             msgs_as_objects, tools=tools_dict,
-            continuation=True
+            continuation=True, conv_id=conv_id, delivered=pre_delivered
         )
 
     # ── 工具名（用于后续提取） ──
@@ -566,14 +613,18 @@ async def anthropic_messages(
     # ═══════════════════════════════════════════════════════════
     if stream:
         async def _wrap():
-            mimo_gen = stream_chat(client, query, False, model, multi_medias=multi_medias, conversation_id=conv_id)
+            mimo_gen = stream_chat(
+                client, query, False, model, multi_medias=multi_medias,
+                conversation_id=conv_id, stop_on_tool_calls=set(tool_names or []),
+            )
             async for event in _anthropic_stream_think_wrapper(
                 mimo_gen, model, msg_id, tool_names=tool_names,
+                on_native_tool_calls=lambda: _remove_session(account.user_id, conv_id),
             ):
                 yield event
 
         return StreamingResponse(
-            _wrap(),
+            release_if_silent(_wrap(), conv_id, claimed_fps),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -585,7 +636,7 @@ async def anthropic_messages(
     # 非流式
     # ═══════════════════════════════════════════════════════════
     try:
-        content, think_content, usage, _ = await client.call_api(
+        content, think_content, usage, _, native_tool_calls = await client.call_api(
             query, False, model, multi_medias=multi_medias, conversation_id=conv_id,
         )
 
@@ -600,12 +651,26 @@ async def anthropic_messages(
         # 提取工具调用
         tool_calls = None
         if tool_names:
-            result = extract_tool_call(content, tool_names)
-            if result:
-                if result[0]:
-                    tool_calls = result[0]
-                if result[1] is not None:
-                    content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
+            # 优先采用上游原生 toolCalls（v2.6）；命中后废弃会话，
+            # 下一轮按完整历史新建，避免上游上下文残留失败回执。
+            if native_tool_calls:
+                known = set(tool_names)
+                tool_calls = [normalize_native_tool_call(tc) for tc in native_tool_calls]
+                tool_calls = [tc for tc in tool_calls
+                              if tc and tc["function"]["name"] in known]
+                if tool_calls:
+                    logger.info("[工具调用] anthropic(非流式) 上游原生 toolCalls %d 个: %s，废弃会话 %s",
+                                len(tool_calls),
+                                [tc["function"]["name"] for tc in tool_calls],
+                                (conv_id or "")[:12])
+                    _remove_session(account.user_id, conv_id)
+            if not tool_calls:
+                result = extract_tool_call(content, tool_names)
+                if result:
+                    if result[0]:
+                        tool_calls = result[0]
+                    if result[1] is not None:
+                        content = result[1]  # 使用清理后的文本（含 MiMoML 残留清理）
 
         content = _strip_tool_name_prefix(content, tool_names or [])
         content = _strip_mimo_prefix(content)
@@ -640,11 +705,13 @@ async def anthropic_messages(
         return anthropic_result
 
     except MimoApiError as e:
+        release_delivered(conv_id, claimed_fps)
         raise HTTPException(
             status_code=e.status_code,
             detail=_anthropic_error_response(f"MiMo API: {e.response_body[:200]}", "api_error"),
         )
     except Exception as e:
+        release_delivered(conv_id, claimed_fps)
         import traceback
         traceback.print_exc()
         raise HTTPException(
@@ -707,7 +774,7 @@ async def anthropic_create_batch_ep(request: Request):
 
         client = MimoClient(account)
         try:
-            c, tc, usage, _ = await client.call_api(query, False, model)
+            c, tc, usage, _, _ = await client.call_api(query, False, model)
             message = {"role": "assistant", "content": c}
             if tc:
                 message["reasoning_content"] = tc
