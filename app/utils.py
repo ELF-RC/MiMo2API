@@ -4,11 +4,15 @@
 """
 
 import re
+import time
 import hashlib
 import json as _json
 import httpx
 from typing import Optional, List, Tuple, Dict, Any
 from .config import MimoAccount
+from .logging_setup import get_logger
+
+logger = get_logger("utils")
 
 
 def parse_curl(curl_command: str) -> Optional[MimoAccount]:
@@ -191,9 +195,12 @@ async def upload_text_file_to_mimo(
 
     md5 = hashlib.md5(binary_data).hexdigest()
 
-    cookie = f"serviceToken={account.service_token}; userId={account.user_id}; xiaomichatbot_ph={account.xiaomichatbot_ph}"
+    ph = account.xiaomichatbot_ph
+    logger.info("[上传] 文本文件 name=%s size=%d字 mime=%s", filename, len(binary_data), mime_type)
+    # 与 upload_media_to_mimo 一致：用 cookies 字典（此前误用未定义的 cookies 导致 NameError，
+    # 文本文件上传永远静默失败）
+    cookies = {"serviceToken": account.service_token, "userId": account.user_id, "xiaomichatbot_ph": ph}
     headers = {
-        "Cookie": cookie,
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Referer": "https://aistudio.xiaomimimo.com/",
@@ -202,15 +209,15 @@ async def upload_text_file_to_mimo(
 
     async with httpx.AsyncClient(timeout=60) as client:
         try:
-            ph = account.xiaomichatbot_ph
             info_res = await client.post(
                 f"https://aistudio.xiaomimimo.com/open-apis/resource/genUploadInfo?xiaomichatbot_ph={ph}",
                 json={"fileName": filename, "fileContentMd5": md5},
-                headers=headers
+                headers=headers,
+                cookies=cookies
             )
             info_data = info_res.json()
             if info_data.get("code") != 0 or not info_data.get("data"):
-                print(f"[uploadTextFile] genUploadInfo failed: {info_data}")
+                logger.error("[uploadTextFile] genUploadInfo failed: %s", info_data)
                 return None
 
             upload_url = info_data["data"]["uploadUrl"]
@@ -220,7 +227,7 @@ async def upload_text_file_to_mimo(
             put_headers = {"Content-Type": "application/octet-stream"}
             put_res = await client.put(upload_url, content=binary_data, headers=put_headers)
             if put_res.status_code != 200:
-                print(f"[uploadTextFile] PUT failed: {put_res.status_code}")
+                logger.error("[uploadTextFile] PUT failed: %s", put_res.status_code)
                 return None
 
             from urllib.parse import quote
@@ -259,10 +266,12 @@ async def upload_text_file_to_mimo(
                 await asyncio.sleep(2)
 
             if not parse_res:
-                print("[uploadTextFile] Parse failed after retries")
+                logger.error("[uploadTextFile] Parse failed after retries (filename=%s)", filename)
                 return None
 
             resource_id = parse_res["data"]["id"]
+            logger.info("[上传] 文本文件完成 name=%s → resourceId=%s tokenUsage=%s",
+                        filename, resource_id, parse_res["data"].get("tokenUsage", 0))
             return {
                 "mediaType": "file",
                 "fileUrl": resource_url,
@@ -277,7 +286,7 @@ async def upload_text_file_to_mimo(
             }
 
         except Exception as e:
-            print(f"[uploadTextFile] Error: {e}")
+            logger.error("[uploadTextFile] Error: %s", e)
             return None
 
 
@@ -306,6 +315,7 @@ async def upload_media_to_mimo(
 
     ph = account.xiaomichatbot_ph
     cookies = {"serviceToken": account.service_token, "userId": account.user_id, "xiaomichatbot_ph": ph}
+    logger.info("[上传] 媒体文件 name=%s size=%d字 mime=%s", file_name, len(binary_data), mime_type)
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
@@ -324,7 +334,7 @@ async def upload_media_to_mimo(
             )
             info_data = info_res.json()
             if info_data.get("code") != 0 or not info_data.get("data"):
-                print(f"[uploadMedia] genUploadInfo failed: {info_data}")
+                logger.error("[uploadMedia] genUploadInfo failed: %s", info_data)
                 return None
 
             upload_url = info_data["data"]["uploadUrl"]
@@ -334,7 +344,7 @@ async def upload_media_to_mimo(
             put_headers = {"Content-Type": "application/octet-stream"}
             put_res = await client.put(upload_url, content=binary_data, headers=put_headers)
             if put_res.status_code != 200:
-                print(f"[uploadMedia] PUT failed: {put_res.status_code}")
+                logger.error("[uploadMedia] PUT failed: %s", put_res.status_code)
                 return None
 
             from urllib.parse import quote
@@ -373,13 +383,15 @@ async def upload_media_to_mimo(
                 await asyncio.sleep(2)
 
             if not parse_res:
-                print("[uploadMedia] Parse failed after retries")
+                logger.error("[uploadMedia] Parse failed after retries")
                 return None
 
             resource_id = parse_res["data"]["id"]
             is_video = mime_type.startswith("video/")
             is_audio = mime_type.startswith("audio/")
             media_type = "video" if is_video else ("audio" if is_audio else "image")
+            logger.info("[上传] 媒体文件完成 name=%s type=%s → resourceId=%s",
+                        file_name, media_type, resource_id)
 
             return {
                 "mediaType": media_type,
