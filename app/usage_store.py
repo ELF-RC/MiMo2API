@@ -5,7 +5,9 @@ import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-_USAGE_FILE = Path(__file__).parent.parent / "usage.json"
+from .paths import DATA_DIR, ensure_data_dir
+ensure_data_dir()
+_USAGE_FILE = DATA_DIR / "usage.json"
 _LOCK = threading.Lock()
 
 

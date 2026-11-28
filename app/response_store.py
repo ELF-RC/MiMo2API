@@ -1,10 +1,16 @@
 """Local persistence for Responses API compatibility state."""
 
+from typing import Optional
 import json
 import threading
 from pathlib import Path
 
-_STORE_FILE = Path(__file__).parent / "responses.json"
+from .logging_setup import get_logger
+from .paths import DATA_DIR, ensure_data_dir
+
+logger = get_logger("response_store")
+ensure_data_dir()
+_STORE_FILE = DATA_DIR / "responses.json"
 _LOCK = threading.Lock()
 
 

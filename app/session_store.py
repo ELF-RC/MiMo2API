@@ -10,15 +10,24 @@
 
 import json
 import hashlib
+import threading
 import time
 import uuid
 from pathlib import Path
 
-SESSION_FILE = Path(__file__).parent.parent / "sessions.json"
+from .logging_setup import get_logger
+from .paths import DATA_DIR, ensure_data_dir
+
+logger = get_logger("session_store")
+ensure_data_dir()
+SESSION_FILE = DATA_DIR / "sessions.json"
+
+# 读-改-写全局锁：多对话/多账号并发时防丢失更新（后台清理线程也写此文件）
+_LOCK = threading.RLock()
 
 # token 超限后强制清屏（MiMo 上下文 ~128K，留余量）
 TOKEN_THRESHOLD = 150000
-# 会话 7 天过期
+# 会话 3 天过期
 SESSION_TTL = 3 * 86400
 # 每个账号最多保留的会话数
 MAX_SESSIONS_PER_ACCOUNT = 20
@@ -34,7 +43,14 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
-    SESSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    """原子写入：先写 .tmp 再替换，避免写一半损坏 sessions.json。"""
+    tmp = SESSION_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    try:
+        tmp.replace(SESSION_FILE)
+    except OSError:
+        # Windows 上目标被占用时回退直接写
+        SESSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _fingerprint(messages: list) -> str:

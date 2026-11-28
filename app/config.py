@@ -175,12 +175,15 @@ def _decrypt_account(raw: dict, box: SecretBox) -> MimoAccount:
 class ConfigManager:
     """配置管理器 - 线程安全"""
 
-    def __init__(self, config_file: str = "config.json"):
-        self.config_file = Path(config_file)
+    def __init__(self, config_file: str = None):
+        from .paths import DATA_DIR, ensure_data_dir
+        ensure_data_dir()
+        self.config_file = Path(config_file) if config_file else DATA_DIR / "config.json"
         self.box = SecretBox(self.config_file)
         self.config = Config()
         self.lock = threading.RLock()
         self.account_idx = 0
+        self.conv_account_map = {}   # conv_id -> user_id：对话↔账号 粘性绑定（避免限速）
         self.load()
 
     def load(self):
@@ -200,13 +203,22 @@ class ConfigManager:
                 models=data.get("models", []),
                 tools_passthrough=data.get("tools_passthrough", DEFAULT_TOOLS_PASSTHROUGH),
                 compression_mode=data.get("compression_mode", DEFAULT_COMPRESSION_MODE),
+                summary_api_url=data.get("summary_api_url", ""),
+                summary_model=data.get("summary_model", ""),
+                summary_api_key=self.box.decrypt(data.get("summary_api_key", "")),
             )
+            # 一次性默认值对齐：旧公开默认 '***' → 'admin'（只影响出厂默认值，
+            # 用户自设密码不受影响；保证“默认用户名/密码都是 admin”的预期）
+            if self.config.admin_password == "***":
+                self.config.admin_password = DEFAULT_ADMIN_PASSWORD
+                logger.info("[Config] 旧默认密码 '***' 已对齐为 'admin'（仅影响出厂默认值）")
+                self.save()
             # 明文 → 密文迁移
             if self._has_legacy_plaintext(data):
-                print("[Config] migrating plaintext secrets to encrypted storage")
+                logger.info("[Config] migrating plaintext secrets to encrypted storage")
                 self.save()
         except Exception as e:
-            print(f"加载配置失败: {e}")
+            logger.error("[Config] 加载配置失败: %s", e)
             self.config = Config()
             self.save()
 
@@ -226,16 +238,19 @@ class ConfigManager:
         with self.lock:
             try:
                 payload = self.config.to_save_dict(self.box)
-                self.config_file.write_text(
+                # 原子写：先写临时文件再替换，避免写一半损坏 config.json（含密文凭证）
+                tmp = self.config_file.with_suffix(".json.tmp")
+                tmp.write_text(
                     json.dumps(payload, indent=2, ensure_ascii=False),
                     encoding="utf-8",
                 )
+                os.replace(str(tmp), str(self.config_file))
                 try:
                     os.chmod(self.config_file, 0o600)
                 except OSError:
                     pass
             except Exception as e:
-                print(f"保存配置失败: {e}")
+                logger.error("[Config] 保存配置失败: %s", e)
 
     def validate_api_key(self, key: str) -> bool:
         with self.lock:

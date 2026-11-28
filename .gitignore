@@ -16,3 +16,4 @@ fix_partial.py
 fix_regex.py
 venv/
 NUL
+data/

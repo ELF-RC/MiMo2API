@@ -1,5 +1,8 @@
+import json
+import uuid
+from typing import Dict, List, Optional, Union
 from .anthropic import error_response, convert_request
-_message_store: dict[str, dict] = {}
+_message_store: Dict[str, dict] = {}
 _MAX_STORED_MESSAGES = 1000
 
 
@@ -11,7 +14,7 @@ def store_message(msg_id: str, response: dict) -> None:
             _message_store.pop(k, None)
 
 
-def get_message(msg_id: str) -> dict | None:
+def get_message(msg_id: str) -> Optional[dict]:
     return _message_store.get(msg_id)
 
 
@@ -60,6 +63,13 @@ import asyncio as _asyncio
 _BATCH_STORAGE_DIR = None
 
 
+def _default_storage_dir() -> str:
+    """默认存储目录：data/anthropic_batches（统一进 data/，不落 /tmp）。"""
+    from .paths import DATA_DIR, ensure_data_dir
+    ensure_data_dir()
+    return str(DATA_DIR / "anthropic_batches")
+
+
 def init_batch_storage(storage_dir: str) -> None:
     global _BATCH_STORAGE_DIR
     _BATCH_STORAGE_DIR = storage_dir
@@ -67,18 +77,18 @@ def init_batch_storage(storage_dir: str) -> None:
 
 
 def _batch_path(batch_id: str = None) -> str:
-    d = _BATCH_STORAGE_DIR or "/tmp/anthropic_batches"
+    d = _BATCH_STORAGE_DIR or _default_storage_dir()
     if batch_id:
         return _os.path.join(d, f"{batch_id}.json")
     return d
 
 
 def _results_path(batch_id: str) -> str:
-    d = _BATCH_STORAGE_DIR or "/tmp/anthropic_batches"
+    d = _BATCH_STORAGE_DIR or _default_storage_dir()
     return _os.path.join(d, f"{batch_id}_results.jsonl")
 
 
-def _load_all_batches() -> dict[str, dict]:
+def _load_all_batches() -> Dict[str, dict]:
     batches = {}
     d = _batch_path()
     if not _os.path.isdir(d):
@@ -122,7 +132,7 @@ def create_batch(requests_data: list, model: str = "deepseek-default") -> dict:
     return batch
 
 
-def get_batch(batch_id: str) -> dict | None:
+def get_batch(batch_id: str) -> Optional[dict]:
     batches = _load_all_batches()
     return batches.get(batch_id)
 
@@ -157,7 +167,7 @@ def list_batches(status: str = None, limit: int = 20, after_id: str = None) -> d
     }
 
 
-def cancel_batch(batch_id: str) -> dict | None:
+def cancel_batch(batch_id: str) -> Optional[dict]:
     batch = get_batch(batch_id)
     if batch is None:
         return None
@@ -203,7 +213,7 @@ def finalize_batch(batch_id: str) -> None:
     _save_batch(batch)
 
 
-def get_batch_results(batch_id: str) -> list[dict] | dict | None:
+def get_batch_results(batch_id: str) -> Union[List[dict], Optional[dict]]:
     rf = _results_path(batch_id)
     if not _os.path.exists(rf):
         return None
