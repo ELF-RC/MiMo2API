@@ -1,315 +1,535 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MiMo2API</title>
     <style>
+        /* ═══════════ MiuiX / HyperOS 设计令牌 ═══════════ */
         :root {
-            --primary: #6366f1;
-            --primary-hover: #4f46e5;
-            --success: #10b981;
-            --success-hover: #059669;
-            --danger: #ef4444;
-            --danger-hover: #dc2626;
-            --bg: #0f172a;
-            --bg-card: #1e293b;
-            --bg-input: #334155;
-            --text: #f1f5f9;
-            --text-muted: #94a3b8;
-            --border: #475569;
-            --shadow: rgba(0, 0, 0, 0.3);
+            --mi-blue: #3482FF;
+            --mi-indigo: #6A5CFF;
+            --accent-grad: linear-gradient(135deg, #3482FF 0%, #6A5CFF 100%);
+            --bg: #F1F3F7;
+            --bg-card: #FFFFFF;
+            --bg-soft: #F5F6FA;
+            --bg-deep: #0E0F13;
+            --text: #17181C;
+            --text-2: #5A5F6B;
+            --text-3: #9AA0AC;
+            --border: rgba(23, 24, 28, 0.07);
+            --shadow: 0 10px 30px rgba(23, 24, 28, 0.07);
+            --shadow-soft: 0 4px 14px rgba(23, 24, 28, 0.06);
+            --ok: #22C55E; --err: #F04438; --warn: #F79009;
+            --radius-lg: 22px; --radius: 16px; --radius-sm: 12px;
+        }
+        [data-theme="dark"] {
+            --bg: #0B0C0F;
+            --bg-card: #16171C;
+            --bg-soft: #1E2027;
+            --text: #F2F3F5;
+            --text-2: #A6ABB6;
+            --text-3: #6B7280;
+            --border: rgba(255, 255, 255, 0.08);
+            --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+            --shadow-soft: 0 4px 14px rgba(0, 0, 0, 0.35);
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
+        html { -webkit-tap-highlight-color: transparent; }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, var(--bg) 0%, #1a1a2e 100%);
-            min-height: 100vh; color: var(--text); line-height: 1.6;
+            font-family: "MiSans", "MiSans VF", "HarmonyOS Sans SC", "PingFang SC",
+                         -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg); color: var(--text);
+            min-height: 100vh; line-height: 1.6;
+            transition: background .3s, color .3s;
         }
-        .container { max-width: 720px; margin: 0 auto; padding: 40px 20px; }
-        .header { text-align: center; margin-bottom: 40px; }
-        .header h1 {
-            font-size: 2.2rem; font-weight: 700;
-            background: linear-gradient(135deg, #6366f1, #a855f7, #ec4899);
-            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            background-clip: text; margin-bottom: 8px;
+        /* 背景柔光斑（HyperOS 氛围感） */
+        .bg-blob { position: fixed; border-radius: 50%; filter: blur(100px); opacity: .55; z-index: 0; pointer-events: none; }
+        .blob-1 { width: 520px; height: 520px; background: #C9D9FF; top: -180px; left: -140px; }
+        .blob-2 { width: 560px; height: 560px; background: #E9D9FF; bottom: -220px; right: -160px; }
+        [data-theme="dark"] .bg-blob { opacity: .14; }
+
+        .container { position: relative; z-index: 1; max-width: 820px; margin: 0 auto; padding: 32px 20px 60px; }
+
+        /* ═══════════ 顶栏 ═══════════ */
+        .topbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 18px; }
+        .brand { display: flex; align-items: center; gap: 14px; }
+        .logo {
+            width: 52px; height: 52px; border-radius: 16px; flex-shrink: 0;
+            background: var(--accent-grad); color: #fff; font-size: 26px; font-weight: 700;
+            display: flex; align-items: center; justify-content: center;
+            box-shadow: 0 8px 20px rgba(52, 130, 255, 0.35);
         }
-        .header p { color: var(--text-muted); font-size: 1rem; }
-        .card {
-            background: var(--bg-card); border-radius: 16px; padding: 24px;
-            margin-bottom: 24px; box-shadow: 0 4px 24px var(--shadow);
-            border: 1px solid rgba(255,255,255,0.05);
+        .brand h1 {
+            font-size: 1.55rem; font-weight: 700; letter-spacing: .3px;
+            background: var(--accent-grad); -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent; background-clip: text;
         }
-        .card h2 {
-            font-size: 1.25rem; font-weight: 600; margin-bottom: 16px;
-            display: flex; align-items: center; gap: 10px;
+        .brand p { color: var(--text-3); font-size: 12.5px; margin-top: -2px; }
+        .top-actions { display: flex; gap: 10px; }
+        .icon-btn {
+            height: 38px; padding: 0 16px; border-radius: 999px; border: none;
+            background: var(--bg-card); color: var(--text-2); font-size: 13px; font-weight: 600;
+            cursor: pointer; box-shadow: var(--shadow-soft); transition: all .2s;
+            display: inline-flex; align-items: center; gap: 6px;
         }
-        .card h2::before {
-            content: ''; width: 4px; height: 20px;
-            background: linear-gradient(180deg, var(--primary), #a855f7);
-            border-radius: 2px;
+        .icon-btn:hover { transform: translateY(-1px); color: var(--mi-blue); }
+        .icon-btn:active { transform: scale(.96); }
+
+        /* 状态药丸 */
+        .statusbar {
+            display: inline-flex; align-items: center; gap: 12px;
+            background: var(--bg-card); border-radius: 999px; padding: 8px 20px;
+            box-shadow: var(--shadow-soft); font-size: 12.5px; color: var(--text-2);
+            margin-bottom: 22px;
         }
-        input, textarea {
-            width: 100%; padding: 12px 16px;
-            background: var(--bg-input); border: 1px solid var(--border);
-            border-radius: 10px; color: var(--text); font-size: 14px;
-            transition: border-color 0.2s; outline: none;
+        .statusbar .sep { width: 1px; height: 14px; background: var(--border); }
+        .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+
+        /* ═══════════ 吸顶跳转条（平铺页导航） ═══════════ */
+        .jumpbar {
+            display: flex; gap: 4px; background: var(--bg-card); border-radius: 999px;
+            padding: 5px; margin-bottom: 18px; overflow-x: auto; scrollbar-width: none;
+            position: sticky; top: 10px; z-index: 50; box-shadow: var(--shadow-soft);
         }
-        input:focus, textarea:focus {
-            border-color: var(--primary);
-            box-shadow: 0 0 0 3px rgba(99,102,241,0.2);
+        .jumpbar::-webkit-scrollbar { display: none; }
+        .jump-item {
+            flex: 1; min-width: max-content; padding: 10px 14px; border: none; border-radius: 999px;
+            background: transparent; color: var(--text-2); font-size: 13.5px; font-weight: 600;
+            cursor: pointer; transition: all .25s; display: inline-flex; align-items: center;
+            justify-content: center; gap: 6px; font-family: inherit;
         }
-        input::placeholder, textarea::placeholder { color: var(--text-muted); }
+        .jump-item:hover { color: var(--mi-blue); background: var(--bg-soft); }
+        .jump-item.active {
+            background: var(--accent-grad); color: #fff;
+            box-shadow: 0 4px 14px rgba(52, 130, 255, 0.3);
+        }
+
+        /* ═══════════ 平铺区块（一页全展开） ═══════════ */
+        .panel {
+            background: var(--bg-card); border-radius: var(--radius-lg);
+            padding: 26px; box-shadow: var(--shadow); margin-bottom: 18px;
+            scroll-margin-top: 76px;
+        }
+        .block-title {
+            display: flex; align-items: center; gap: 10px; font-size: 1.15rem;
+            font-weight: 700; margin-bottom: 18px;
+        }
+        .block-title .bt-icon {
+            width: 36px; height: 36px; border-radius: 12px; background: var(--accent-grad);
+            color: #fff; font-size: 17px; display: inline-flex; align-items: center;
+            justify-content: center; box-shadow: 0 6px 14px rgba(52, 130, 255, 0.28);
+        }
+
+        .section-title {
+            font-size: 13px; font-weight: 700; color: var(--text-3);
+            letter-spacing: .8px; text-transform: uppercase;
+            margin: 26px 0 12px; display: flex; align-items: center; gap: 8px;
+        }
+        .section-title:first-child { margin-top: 0; }
+        .section-title .st-icon {
+            width: 26px; height: 26px; border-radius: 9px; background: var(--accent-grad);
+            color: #fff; font-size: 13px; display: inline-flex; align-items: center;
+            justify-content: center; box-shadow: 0 4px 10px rgba(52, 130, 255, 0.28);
+        }
+
+        .group {
+            background: var(--bg-soft); border-radius: var(--radius); overflow: hidden;
+        }
+        [data-theme="dark"] .group { background: var(--bg-soft); }
+        .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 15px 18px; }
+        .row + .row { border-top: 1px solid var(--border); }
+        .row .row-label { font-size: 14px; font-weight: 600; }
+        .row .row-desc { font-size: 12px; color: var(--text-3); margin-top: 2px; max-width: 460px; }
+
+        /* ═══════════ 输入 ═══════════ */
+        input, textarea, select {
+            width: 100%; padding: 12px 16px; background: var(--bg-soft);
+            border: 1.5px solid transparent; border-radius: var(--radius-sm);
+            color: var(--text); font-size: 14px; outline: none;
+            transition: border-color .2s, box-shadow .2s, background .2s; font-family: inherit;
+        }
+        [data-theme="dark"] input, [data-theme="dark"] textarea, [data-theme="dark"] select { background: #22242C; }
+        input:focus, textarea:focus, select:focus {
+            border-color: var(--mi-blue);
+            box-shadow: 0 0 0 4px rgba(52, 130, 255, 0.16);
+        }
+        input::placeholder, textarea::placeholder { color: var(--text-3); }
         textarea {
-            height: 140px; font-family: 'SF Mono', Monaco, monospace;
-            font-size: 12px; resize: vertical;
+            min-height: 130px; font-family: "SF Mono", Monaco, Consolas, monospace;
+            font-size: 12.5px; resize: vertical;
         }
-        button {
-            padding: 10px 20px; border: none; border-radius: 8px;
-            font-size: 14px; font-weight: 500; cursor: pointer;
-            transition: all 0.2s; display: inline-flex;
-            align-items: center; gap: 6px;
-        }
-        .btn-primary {
-            background: linear-gradient(135deg, var(--primary), #8b5cf6);
-            color: white;
-        }
-        .btn-primary:hover { background: linear-gradient(135deg, var(--primary-hover), #7c3aed); }
-        .btn-success { background: linear-gradient(135deg, var(--success), #34d399); color: white; }
-        .btn-success:hover { background: linear-gradient(135deg, var(--success-hover), #10b981); }
-        .btn-danger { background: var(--danger); color: white; padding: 6px 12px; font-size: 12px; }
-        .btn-danger:hover { background: var(--danger-hover); }
-        .btn-outline {
-            background: transparent; border: 1px solid var(--border);
-            color: var(--text); padding: 8px 16px; font-size: 13px;
-        }
-        .btn-outline:hover { background: var(--bg-input); border-color: var(--primary); }
-        .btn-group { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+        select { appearance: none; cursor: pointer; }
         .field { margin-bottom: 12px; }
-        .field label {
-            display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 4px;
-        }
+        .field label { display: block; font-size: 12px; color: var(--text-3); margin-bottom: 6px; font-weight: 600; }
+        .field-row { display: flex; gap: 12px; }
+        .field-row .field { flex: 1; }
 
-        /* Toggle switch */
-        .toggle-row { display:flex; align-items:center; justify-content:space-between; }
-        .toggle-label { font-size:12px; color:var(--text-muted); }
-        .switch { position:relative; display:inline-block; width:40px; height:22px; }
-        .switch input { opacity:0; width:0; height:0; }
+        /* ═══════════ 按钮（药丸） ═══════════ */
+        .btn {
+            padding: 11px 22px; border: none; border-radius: 999px; font-size: 14px;
+            font-weight: 600; cursor: pointer; transition: all .2s; font-family: inherit;
+            display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+        }
+        .btn:active { transform: scale(.96); }
+        .btn-primary {
+            background: var(--accent-grad); color: #fff;
+            box-shadow: 0 8px 20px rgba(52, 130, 255, 0.32);
+        }
+        .btn-primary:hover { filter: brightness(1.06); }
+        .btn-soft { background: var(--bg-soft); color: var(--text); }
+        .btn-soft:hover { color: var(--mi-blue); box-shadow: var(--shadow-soft); }
+        .btn-danger { background: rgba(240, 68, 56, 0.12); color: var(--err); }
+        .btn-danger:hover { background: var(--err); color: #fff; }
+        .btn-block { width: 100%; }
+        .btn-group { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+        .btn[disabled] { opacity: .55; cursor: not-allowed; }
+
+        /* ═══════════ 开关（MiuiX pill switch） ═══════════ */
+        .switch { position: relative; display: inline-block; width: 48px; height: 28px; flex-shrink: 0; }
+        .switch input { opacity: 0; width: 0; height: 0; }
         .slider {
-            position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0;
-            background:var(--bg-input); border-radius:22px; transition:0.3s;
+            position: absolute; inset: 0; cursor: pointer; border-radius: 999px;
+            background: var(--bg-deep); opacity: .18; transition: .3s;
         }
+        [data-theme="dark"] .slider { background: #fff; opacity: .16; }
         .slider::before {
-            content:''; position:absolute; height:16px; width:16px; left:3px; bottom:3px;
-            background:var(--text-muted); border-radius:50%; transition:0.3s;
+            content: ''; position: absolute; height: 22px; width: 22px; left: 3px; top: 3px;
+            background: #fff; border-radius: 50%; transition: .3s;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
         }
-        .switch input:checked + .slider { background:var(--primary); }
-        .switch input:checked + .slider::before { transform:translateX(18px); background:#fff; }
+        .switch input:checked + .slider { background: var(--mi-blue); opacity: 1; }
+        .switch input:checked + .slider::before { transform: translateX(20px); }
 
-        /* Tabs */
-        .tabs {
-            display: flex; gap: 0; margin-bottom: 0;
-            border-radius: 10px 10px 0 0; overflow: hidden;
-            border: 1px solid var(--border); border-bottom: none;
-        }
-        .tab {
-            flex: 1; padding: 10px 4px; text-align: center; font-size: 13px;
-            cursor: pointer; background: var(--bg); color: var(--text-muted);
-            transition: all 0.2s; border: none;
-        }
-        .tab.active { background: var(--primary); color: #fff; }
-        .tab:first-child { border-radius: 10px 0 0 0; }
-        .tab:last-child { border-radius: 0 10px 0 0; }
-        .tab-content { border: 1px solid var(--border); border-top: none; border-radius: 0 0 10px 10px; padding: 20px; }
-        .tab-panel { display: none; }
-        .tab-panel.active { display: block; }
-
-        /* Status messages */
+        /* ═══════════ 提示条 / 徽章 ═══════════ */
         .status {
-            padding: 10px 14px; border-radius: 8px; margin: 12px 0; font-size: 13px;
-            display: flex; align-items: center; gap: 8px;
+            padding: 12px 16px; border-radius: var(--radius-sm); margin: 12px 0;
+            font-size: 13px; display: flex; align-items: flex-start; gap: 9px;
         }
-        .status.ok { background: rgba(16,185,129,0.15); color: #34d399; border: 1px solid rgba(16,185,129,0.3); }
-        .status.err { background: rgba(239,68,68,0.15); color: #f87171; border: 1px solid rgba(239,68,68,0.3); }
-        .status.info { background: rgba(99,102,241,0.15); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.3); }
-        .status .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-        .dot-ok { background: #22c55e; }
-        .dot-err { background: #ef4444; }
-        .dot-idle { background: #64748b; }
+        .status.ok { background: rgba(34, 197, 94, 0.12); color: var(--ok); }
+        .status.err { background: rgba(240, 68, 56, 0.12); color: var(--err); }
+        .status.info { background: rgba(52, 130, 255, 0.1); color: var(--mi-blue); }
+        .chip {
+            display: inline-flex; align-items: center; gap: 5px; padding: 3px 11px;
+            border-radius: 999px; font-size: 11.5px; font-weight: 600;
+        }
+        .chip-ok { background: rgba(34, 197, 94, 0.14); color: var(--ok); }
+        .chip-idle { background: var(--bg-soft); color: var(--text-3); }
+        code {
+            background: var(--bg-soft); padding: 2px 8px; border-radius: 7px;
+            font-size: 11.5px; color: var(--mi-blue); word-break: break-all;
+            font-family: "SF Mono", Monaco, Consolas, monospace;
+        }
 
-        /* Account list */
+        /* ═══════════ 账号卡片 ═══════════ */
         .account {
-            background: var(--bg-input); padding: 14px 16px; border-radius: 10px;
-            margin-bottom: 8px; border: 1px solid var(--border);
+            background: var(--bg-soft); border-radius: var(--radius); padding: 16px 18px;
+            margin-bottom: 10px; transition: transform .2s;
         }
-        .account .info-line { font-size: 12px; color: var(--text-muted); margin-bottom: 3px; }
+        .account:hover { transform: translateY(-2px); }
+        .account .info-line { font-size: 12.5px; color: var(--text-2); margin-bottom: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .account .info-line b { color: var(--text); }
-        .account code { background: var(--bg); padding: 1px 6px; border-radius: 4px; font-size: 11px; color: #7dd3fc; word-break: break-all; }
-        .account .actions { display: flex; gap: 8px; margin-top: 10px; }
-        .account .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-        .empty { text-align: center; color: var(--text-muted); padding: 24px; font-size: 14px; }
+        .account .actions { display: flex; gap: 8px; margin-top: 12px; }
+        .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+        .empty { text-align: center; color: var(--text-3); padding: 34px 20px; font-size: 14px; }
+        .empty .icon { font-size: 42px; margin-bottom: 10px; }
 
-        /* Toast */
+        /* ═══════════ Toast（MiuiX 药丸） ═══════════ */
         .toast {
-            position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
-            padding: 10px 20px; border-radius: 8px; font-size: 13px; z-index: 999;
-            display: none; white-space: nowrap;
+            position: fixed; top: 22px; left: 50%; transform: translate(-50%, -16px);
+            padding: 11px 22px; border-radius: 999px; font-size: 13px; font-weight: 600;
+            z-index: 999; opacity: 0; pointer-events: none; transition: all .3s cubic-bezier(.2, .9, .3, 1.2);
+            backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18); white-space: nowrap;
         }
-        .toast.show { display: block; }
-        .toast-ok { background: #064e3b; color: #6ee7b7; }
-        .toast-err { background: #7f1d1d; color: #fca5a5; }
+        .toast.show { opacity: 1; transform: translate(-50%, 0); }
+        .toast-ok { background: rgba(34, 197, 94, 0.92); color: #fff; }
+        .toast-err { background: rgba(240, 68, 56, 0.94); color: #fff; }
 
-        /* Responsive */
-        @media (max-width: 480px) {
-            .container { padding: 20px 16px; }
-            .header h1 { font-size: 1.8rem; }
-            .card { padding: 20px; }
-            .btn-group { flex-direction: column; }
-            .btn-group button { width: 100%; justify-content: center; }
-        }
-
-        /* Usage table */
+        /* ═══════════ 用量统计表 ═══════════ */
+        .usage-scroll { max-height: 440px; overflow-y: auto; border-radius: var(--radius); }
         .usage-tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
-        .usage-tbl th, .usage-tbl td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--border); }
-        .usage-tbl th { color: var(--text-muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap; position: sticky; top: 0; background: var(--bg-card); z-index: 1; }
+        .usage-tbl th, .usage-tbl td { padding: 11px 14px; text-align: right; border-bottom: 1px solid var(--border); }
+        .usage-tbl th {
+            color: var(--text-3); font-weight: 600; font-size: 11px; text-transform: uppercase;
+            letter-spacing: .6px; white-space: nowrap; position: sticky; top: 0;
+            background: var(--bg-card); z-index: 1;
+        }
         .usage-tbl td { font-variant-numeric: tabular-nums; }
         .usage-tbl tr:last-child td { border-bottom: none; }
-        .usage-tbl .model-cell { text-align: left; }
-        .usage-scroll { max-height: 440px; overflow-y: auto; }
-        .usage-tbl .total-row { font-weight: 600; border-top: 2px solid var(--primary); }
-        .usage-tbl .total-row td { padding-top: 14px; color: #a5b4fc; background: var(--bg-card); position: sticky; bottom: 0; }
-        .usage-empty { text-align: center; color: var(--text-muted); padding: 40px 20px; }
-        .usage-empty .icon { font-size: 40px; margin-bottom: 10px; }
-
-        /* Period & model filter buttons */
-        .period-btn {
-            padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border);
-            background: transparent; color: var(--text);
-            font-size: 13px; cursor: pointer; transition: all 0.2s;
+        .usage-tbl .model-cell { text-align: left; font-weight: 600; }
+        .usage-tbl .total-row td {
+            font-weight: 700; color: var(--mi-blue); background: var(--bg-soft);
+            position: sticky; bottom: 0;
         }
-        .period-btn:hover { background: var(--bg-input); border-color: var(--primary); }
-        .period-btn.active {
-            background: var(--primary); color: #fff; border-color: var(--primary);
+        .usage-empty { text-align: center; color: var(--text-3); padding: 44px 20px; }
+        .usage-empty .icon { font-size: 42px; margin-bottom: 10px; }
+        .period-btn {
+            padding: 8px 18px; border-radius: 999px; border: none; background: var(--bg-soft);
+            color: var(--text-2); font-size: 13px; font-weight: 600; cursor: pointer; transition: all .2s;
+        }
+        .period-btn.active { background: var(--accent-grad); color: #fff; box-shadow: 0 6px 16px rgba(52, 130, 255, 0.3); }
+
+        /* ═══════════ 日志查看器（终端质感） ═══════════ */
+        .log-toolbar { display: flex; gap: 10px; align-items: flex-end; margin-bottom: 10px; }
+        .log-toolbar .field { margin-bottom: 0; flex: 1; }
+        .log-view {
+            background: var(--bg-deep); border-radius: var(--radius); padding: 16px;
+            font-family: "SF Mono", Monaco, Consolas, monospace; font-size: 11px;
+            line-height: 1.8; max-height: 400px; overflow: auto; white-space: pre-wrap;
+            word-break: break-all; color: #8B93A1; min-height: 130px;
+        }
+        .log-view .lv-ERROR { color: #FF7B72; }
+        .log-view .lv-WARNING { color: #EAB308; }
+        .log-view .lv-INFO { color: #79C0FF; }
+
+        /* 折叠说明 */
+        details { margin-bottom: 12px; }
+        details summary {
+            cursor: pointer; color: var(--mi-blue); font-size: 13px; font-weight: 600; padding: 6px 0;
+            list-style: none;
+        }
+        details summary::before { content: '▸ '; }
+        details[open] summary::before { content: '▾ '; }
+        details ol { margin: 10px 0; padding-left: 22px; color: var(--text-2); font-size: 13px; line-height: 1.9; }
+        details a { color: var(--mi-blue); text-decoration: none; }
+
+        footer {
+            text-align: center; color: var(--text-3); font-size: 11.5px;
+            margin-top: 28px; letter-spacing: .4px;
+        }
+
+        /* ═══════════ 响应式 ═══════════ */
+        @media (max-width: 560px) {
+            .container { padding: 20px 14px 48px; }
+            .brand h1 { font-size: 1.3rem; }
+            .logo { width: 44px; height: 44px; font-size: 22px; border-radius: 13px; }
+            .panel { padding: 18px; }
+            .field-row { flex-direction: column; gap: 0; }
+            .btn-group { flex-direction: column; }
+            .btn-group .btn { width: 100%; }
+            .jump-item { font-size: 12px; padding: 9px 8px; }
+            .row { flex-direction: column; align-items: stretch; }
         }
     </style>
 </head>
 <body>
+    <div class="bg-blob blob-1"></div>
+    <div class="bg-blob blob-2"></div>
+
     <div class="container">
-        <div class="header">
-            <h1>MiMo2API</h1>
-            <p data-i18n="mimoDesc">小米 MiMo 模型 OpenAI 兼容 API</p>
-            <p id="appVersion" style="margin-top:4px;font-size:12px;color:var(--text-muted);letter-spacing:.5px">v?</p>
-            <div style="position:absolute;top:40px;right:20px">
-                <button onclick="toggleLang()" id="langBtn" style="padding:6px 14px;background:var(--bg-input);color:var(--text-muted);border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:13px">🌐 EN</button>
+        <!-- 顶栏 -->
+        <header class="topbar">
+            <div class="brand">
+                <div class="logo">M</div>
+                <div>
+                    <h1>MiMo2API</h1>
+                    <p id="mimoDesc" data-i18n="mimoDesc">小米 MiMo 模型 OpenAI 兼容 API</p>
+                </div>
             </div>
+            <div class="top-actions">
+                <button class="icon-btn" id="themeBtn" onclick="toggleTheme()">🌙</button>
+                <button class="icon-btn" id="langBtn" onclick="toggleLang()">🌐 EN</button>
+            </div>
+        </header>
+
+        <!-- 状态药丸 -->
+        <div class="statusbar">
+            <span class="live-dot"></span>
+            <span id="sbText">…</span>
+            <span class="sep"></span>
+            <span id="appVersion">v?</span>
         </div>
 
-        <!-- 标签页：cURL / Cookie / 账号 / 用量统计 / API Key -->
-        <div class="card" style="padding: 0; overflow: visible;">
-            <div class="tabs">
-                <div class="tab active" onclick="switchTab('curl')">cURL</div>
-                <div class="tab" onclick="switchTab('cookie')">Cookie</div>
-                <div class="tab" onclick="switchTab('accounts')">账号</div>
-                <div class="tab" onclick="switchTab('apikey')">API Key</div>
-                <div class="tab" onclick="switchTab('usage')">用量统计</div>
+        <!-- 吸顶跳转条（平铺直达） -->
+        <nav class="jumpbar" id="jumpBar">
+            <button class="jump-item active" data-target="panel-curl" onclick="jumpTo('panel-curl')"><span>📋</span><span data-i18n="curl">cURL</span></button>
+            <button class="jump-item" data-target="panel-cookie" onclick="jumpTo('panel-cookie')"><span>🍪</span><span data-i18n="cookie">Cookie</span></button>
+            <button class="jump-item" data-target="panel-accounts" onclick="jumpTo('panel-accounts')"><span>👤</span><span data-i18n="accounts">账号</span></button>
+            <button class="jump-item" data-target="panel-settings" onclick="jumpTo('panel-settings')"><span>⚙️</span><span data-i18n="settings">设置</span></button>
+            <button class="jump-item" data-target="panel-usage" onclick="jumpTo('panel-usage')"><span>📊</span><span data-i18n="usage">用量统计</span></button>
+        </nav>
+
+        <main>
+            <!-- ═══ cURL 导入 ═══ -->
+            <div id="panel-curl" class="panel">
+                <h2 class="block-title"><span class="bt-icon">📋</span>cURL</h2>
+                <details>
+                    <summary data-i18n="howToGet">如何获取？</summary>
+                    <ol>
+                        <li><span data-i18n="step1">登录 </span><a href="https://aistudio.xiaomimimo.com" target="_blank">aistudio.xiaomimimo.com</a></li>
+                        <li data-i18n="step2">按 F12 → Network 标签</li>
+                        <li><span data-i18n="step3">发一条消息，找到 </span><code>chat</code></li>
+                        <li data-i18n="step4">右键 → Copy as cURL，粘贴到下方</li>
+                    </ol>
+                </details>
+                <div class="field">
+                    <textarea id="curl" placeholder="curl 'https://aistudio.xiaomimimo.com/open-apis/bot/chat...'"></textarea>
+                </div>
+                <button class="btn btn-primary btn-block" onclick="parseCurl()" data-i18n="parseCurl">解析 cURL</button>
+                <div id="curlResult"></div>
             </div>
 
-            <div class="tab-content">
-                <!-- cURL 导入 -->
-                <div id="panel-curl" class="tab-panel active">
-                    <details style="margin-bottom:12px">
-                        <summary style="cursor:pointer;color:var(--primary);font-size:13px;padding:6px 0" data-i18n="howToGet">如何获取？</summary>
-                        <ol style="margin:10px 0;padding-left:20px;color:var(--text-muted);font-size:13px;line-height:1.8">
-                            <li data-i18n="step1">登录 <a href="https://aistudio.xiaomimimo.com" target="_blank" style="color:var(--primary)">aistudio.xiaomimimo.com</a></li>
-                            <li data-i18n="step2">按 F12 → Network 标签</li>
-                            <li data-i18n="step3">发一条消息，找到 <code style="background:var(--bg-input);padding:1px 5px;border-radius:3px;font-size:12px">chat</code> 请求</li>
-                            <li data-i18n="step4">右键 → Copy as cURL，粘贴到下方</li>
-                        </ol>
-                    </details>
-                    <textarea id="curl" placeholder="curl 'https://aistudio.xiaomimimo.com/open-apis/bot/chat...'"></textarea>
-                    <button class="btn-primary" style="margin-top:4px;width:100%" onclick="parseCurl()" data-i18n="parseCurl">解析 cURL</button>
-                    <div id="curlResult"></div>
+            <!-- ═══ Cookie 手动输入 ═══ -->
+            <div id="panel-cookie" class="panel">
+                <h2 class="block-title"><span class="bt-icon">🍪</span>Cookie</h2>
+                <div class="status info">
+                    <span data-i18n="cookieHint">从浏览器 Cookie 中获取以下三个值</span>：F12 → Application → Cookies → aistudio.xiaomimimo.com<br>
+                    <span data-i18n="cookieHint2">或直接粘贴整段 Cookie 字符串（用 ; 分隔），点"解析填充"自动拆分</span>
                 </div>
-
-                <!-- Cookie 手动输入 -->
-                <div id="panel-cookie" class="tab-panel">
-                    <div class="status info"><span data-i18n="cookieHint">从浏览器 Cookie 中获取以下三个值</span>：<br>F12 → Application → Cookies → aistudio.xiaomimimo.com<br><span data-i18n="cookieHint2">或直接粘贴整段 Cookie 字符串（用 ; 分隔），点"解析填充"自动拆分</span></div>
-                    <textarea id="c-raw" data-i18n-ph="cookiePH2" placeholder="粘贴整段 Cookie，如: serviceToken=&quot;xxx&quot;; userId=123; xiaomichatbot_ph=&quot;yyy&quot;" style="height:60px"></textarea>
-                    <button class="btn-outline" style="width:100%;margin-bottom:8px" onclick="parseCookieStr()" data-i18n="parseFill">解析填充 ↓</button>
-                    <div class="field"><label>serviceToken</label><input type="text" id="c-st" data-i18n-ph="pasteST" placeholder="粘贴 serviceToken"></div>
-                    <div class="field"><label>userId</label><input type="text" id="c-uid" data-i18n-ph="pasteUID" placeholder="粘贴 userId"></div>
-                    <div class="field"><label>xiaomichatbot_ph</label><input type="text" id="c-ph" data-i18n-ph="pastePH" placeholder="粘贴 xiaomichatbot_ph"></div>
-                    <button id="btn-save-cookie" class="btn-primary" style="width:100%" onclick="saveCookie()" data-i18n="saveAcct">保存账号</button>
+                <div class="field">
+                    <textarea id="c-raw" data-i18n-ph="cookiePH2" placeholder="粘贴整段 Cookie，如: serviceToken=&quot;xxx&quot;; userId=123; xiaomichatbot_ph=&quot;yyy&quot;" style="min-height:72px"></textarea>
                 </div>
-
-                <!-- 账号管理 -->
-                <div id="panel-accounts" class="tab-panel">
-                    <div id="accounts"></div>
-                    <div class="btn-group">
-                        <button class="btn-outline" onclick="loadAccounts()" data-i18n="refresh">刷新</button>
-                        <button class="btn-success" onclick="testAll()" data-i18n="testAll">测试全部</button>
-                        <button class="btn-primary" onclick="cleanupSessions()" style="background:#7c3aed" data-i18n="cleanupSessions">清理过期会话</button>
-                    </div>
+                <button class="btn btn-soft btn-block" onclick="parseCookieStr()" data-i18n="parseFill">解析填充 ↓</button>
+                <div style="height:14px"></div>
+                <div class="group">
+                    <div class="row"><div class="row-label">serviceToken</div><div style="flex:1;max-width:340px"><input type="text" id="c-st" data-i18n-ph="pasteST" placeholder="粘贴 serviceToken"></div></div>
+                    <div class="row"><div class="row-label">userId</div><div style="flex:1;max-width:340px"><input type="text" id="c-uid" data-i18n-ph="pasteUID" placeholder="粘贴 userId"></div></div>
+                    <div class="row"><div class="row-label">xiaomichatbot_ph</div><div style="flex:1;max-width:340px"><input type="text" id="c-ph" data-i18n-ph="pastePH" placeholder="粘贴 xiaomichatbot_ph"></div></div>
                 </div>
+                <button id="btn-save-cookie" class="btn btn-primary btn-block" style="margin-top:14px" onclick="saveCookie()" data-i18n="saveAcct">保存账号</button>
+            </div>
 
-                <!-- API Key 设置 -->
-                <div id="panel-apikey" class="tab-panel">
-                    <div class="field">
-                        <label data-i18n="apiKeysLabel">多个 Key 用逗号分隔</label>
+            <!-- ═══ 账号管理 ═══ -->
+            <div id="panel-accounts" class="panel">
+                <h2 class="block-title"><span class="bt-icon">👤</span><span data-i18n="accounts">账号</span></h2>
+                <div id="accounts"></div>
+                <div class="btn-group">
+                    <button class="btn btn-soft" onclick="loadAccounts()" data-i18n="refresh">刷新</button>
+                    <button class="btn btn-primary" onclick="testAll()" data-i18n="testAll">测试全部</button>
+                    <button class="btn btn-danger" onclick="cleanupSessions()" data-i18n="cleanupSessions">清理过期会话</button>
+                </div>
+            </div>
+
+            <!-- ═══ 设置 ═══ -->
+            <div id="panel-settings" class="panel">
+                <h2 class="block-title"><span class="bt-icon">⚙️</span><span data-i18n="settings">设置</span></h2>
+                <div class="section-title"><span class="st-icon">🔑</span><span data-i18n="secKeys">接口密钥</span></div>
+                <div class="group">
+                    <div class="row" style="display:block">
+                        <div class="row-desc" style="margin-bottom:8px" data-i18n="apiKeysLabel">多个 Key 用逗号分隔</div>
                         <input type="text" id="apiKeys" placeholder="sk-key1, sk-key2, sk-key3">
                     </div>
-                    <div class="field" style="margin-top:12px">
-                        <label data-i18n="adminPwdLabel">管理员密码</label>
-                        <input type="password" id="adminPassword" data-i18n-placeholder="adminPwdPH" placeholder="默认 admin，修改后刷新需重新登录">
-                    </div>
-                    <div class="field" style="margin-top:16px">
-                        <label class="toggle-row">
-                            <span class="toggle-label" data-i18n="passthroughLabel">工具透传模式</span>
-                            <label class="switch">
-                                <input type="checkbox" id="passthroughToggle">
-                                <span class="slider"></span>
-                            </label>
-                        </label>
-                        <div style="font-size:12px;color:var(--text-muted);margin-top:4px" data-i18n="passthroughHint">跳过格式说明书，直接嵌入原始工具定义（适合 Roo Code / Cline）</div>
-                    </div>
-                    <div class="field" style="margin-top:16px">
-                        <label class="toggle-row">
-                            <span class="toggle-label" data-i18n="compressModeLabel">上下文压缩模式</span>
-                            <label class="switch">
-                                <input type="checkbox" id="compressModeToggle">
-                                <span class="slider"></span>
-                            </label>
-                        </label>
-                        <div style="font-size:12px;color:var(--text-muted);margin-top:4px" data-i18n="compressModeHint">开启=LLM摘要压缩（保留关键信息），关闭=滑动窗口裁剪（直接丢弃旧消息）。阈值均为80%。</div>
-                    </div>
-                    <button class="btn-primary" style="width:100%;margin-top:8px" onclick="saveKeys()" data-i18n="saveConfig">保存配置</button>
-                    <div id="keysResult"></div>
                 </div>
 
-                <div id="panel-usage" class="tab-panel">
-                    <div id="usageContent"></div>
-                    <div class="btn-group" style="margin-top:14px;flex-wrap:nowrap;flex-direction:row!important">
-                        <button class="period-btn active" data-p="total" onclick="switchPeriod('total')" data-i18n="periodAll">全部</button>
-                        <button class="period-btn" data-p="week" onclick="switchPeriod('week')" data-i18n="periodWeek">本周</button>
-                        <button class="period-btn" data-p="today" onclick="switchPeriod('today')" data-i18n="periodToday">今日</button>
-                        <button class="btn-outline" onclick="loadUsage()" style="margin-left:auto" data-i18n="refresh2">刷新</button>
-                        <button class="btn-danger" onclick="clearUsage()" data-i18n="clearUsage">清空</button>
+                <div class="section-title"><span class="st-icon">🔐</span><span data-i18n="secPwd">管理密码</span></div>
+                <div class="status info" data-i18n="pwdStableHint">出于稳定考虑，密码只在你显式修改时才改变，留空即保持不变，不会自动修改。</div>
+                <div class="field-row">
+                    <div class="field">
+                        <label data-i18n="newPwdLabel">新密码</label>
+                        <input type="password" id="newPassword" autocomplete="new-password" data-i18n-ph="newPwdPH" placeholder="留空不修改">
+                    </div>
+                    <div class="field">
+                        <label data-i18n="confirmPwdLabel">确认新密码</label>
+                        <input type="password" id="confirmPassword" autocomplete="new-password" data-i18n-ph="confirmPwdPH" placeholder="再输入一次">
                     </div>
                 </div>
+                <button class="btn btn-soft btn-block" onclick="changePassword()" data-i18n="changePwdBtn">修改密码</button>
+
+                <div class="section-title"><span class="st-icon">⚙️</span><span data-i18n="secBehavior">行为</span></div>
+                <div class="group">
+                    <div class="row">
+                        <div>
+                            <div class="row-label" data-i18n="passthroughLabel">工具透传模式</div>
+                            <div class="row-desc" data-i18n="passthroughHint">跳过格式说明书，直接嵌入原始工具定义（适合 Roo Code / Cline）</div>
+                        </div>
+                        <label class="switch"><input type="checkbox" id="passthroughToggle"><span class="slider"></span></label>
+                    </div>
+                    <div class="row">
+                        <div>
+                            <div class="row-label" data-i18n="compressModeLabel">上下文压缩模式</div>
+                            <div class="row-desc" data-i18n="compressModeHint">开启=LLM摘要压缩（保留关键信息），关闭=滑动窗口裁剪（直接丢弃旧消息）。阈值均为80%。</div>
+                        </div>
+                        <label class="switch"><input type="checkbox" id="compressModeToggle"><span class="slider"></span></label>
+                    </div>
+                </div>
+
+                <div class="section-title"><span class="st-icon">🧠</span><span data-i18n="secSummary">摘要模型</span></div>
+                <div class="group">
+                    <div class="row" style="display:block">
+                        <div class="row-desc" style="margin-bottom:10px" data-i18n="summaryModelHint">配一个 OpenAI 兼容对话模型跑摘要可省 MiMo 额度；URL 或模型名留空则默认用 MiMo 本身。</div>
+                        <input type="text" id="summaryApiUrl" placeholder="https://api.example.com/v1（留空=用 MiMo）">
+                        <input type="text" id="summaryModel" placeholder="模型名，如 gpt-4o-mini（留空=用 MiMo）" style="margin-top:8px">
+                        <input type="password" id="summaryApiKey" placeholder="API Key（可选）" style="margin-top:8px">
+                    </div>
+                </div>
+                <button class="btn btn-primary btn-block" style="margin-top:16px" onclick="saveKeys()" data-i18n="saveConfig">保存配置</button>
+                <div id="keysResult"></div>
+
+                <div class="section-title"><span class="st-icon">📜</span><span data-i18n="secLogs">运行日志</span></div>
+                <div class="log-toolbar">
+                    <div class="field">
+                        <label data-i18n="logDateLabel">日期</label>
+                        <select id="logDate" onchange="loadLogs()"><option value="">—</option></select>
+                    </div>
+                    <div class="field">
+                        <label data-i18n="logLinesLabel">行数</label>
+                        <select id="logLines" onchange="loadLogs()">
+                            <option value="50">50</option><option value="100">100</option>
+                            <option value="200" selected>200</option><option value="500">500</option>
+                        </select>
+                    </div>
+                    <button class="btn btn-soft" onclick="loadLogs()" data-i18n="logRefresh">刷新</button>
+                </div>
+                <div class="log-view" id="logView"><span data-i18n="logEmpty">暂无日志，点击“刷新”加载</span></div>
+                <div style="font-size:11px;color:var(--text-3);margin-top:8px" id="logMeta"></div>
             </div>
-        </div>
+
+            <!-- ═══ 用量统计 ═══ -->
+            <div id="panel-usage" class="panel">
+                <h2 class="block-title"><span class="bt-icon">📊</span><span data-i18n="usage">用量统计</span></h2>
+                <div id="usageContent"></div>
+                <div class="btn-group" style="flex-wrap:nowrap">
+                    <button class="period-btn active" data-p="total" onclick="switchPeriod('total')" data-i18n="periodAll">全部</button>
+                    <button class="period-btn" data-p="week" onclick="switchPeriod('week')" data-i18n="periodWeek">本周</button>
+                    <button class="period-btn" data-p="today" onclick="switchPeriod('today')" data-i18n="periodToday">今日</button>
+                    <button class="btn btn-soft" onclick="loadUsage()" style="margin-left:auto" data-i18n="refresh2">刷新</button>
+                    <button class="btn btn-danger" onclick="clearUsage()" data-i18n="clearUsage">清空</button>
+                </div>
+            </div>
+        </main>
+
+        <footer>MiMo2API · MiuiX Design · Powered by 小米 MiMo</footer>
     </div>
 
     <div id="toast" class="toast"></div>
 
     <script>
 var _lang=localStorage.getItem('mimo_lang')||'zh';
-var _I={zh:{"curl":"cURL","cookie":"Cookie","accounts":"账号","apikey":"API Key","usage":"用量统计","parseCurl":"解析 cURL","parseFill":"解析填充 ↓","saveAcct":"保存账号","verifyBtn":"验证中...","saved":"已保存","saveFail":"保存失败","reqFail":"请求失败","refresh":"刷新","testAll":"测试全部","cleanupSessions":"清理过期会话","noAccts":"暂无配置账号","valid":"✅ 有效","notVerified":"⚪ 未验证","test":"测试","delete":"删除","loadFail":"加载失败","testing":"测试中...","testFail":"测试失败","noAcctTest":"无账号可测试","allTestDone":"有效","cleanup":"清理中...","cleanupFail":"清理失败: ","unknown":"未知","deleteConfirm":"确定删除此账号？","deleted":"已删除","deleteFail":"删除失败","usageNoData":"暂无用量数据","usageModel":"模型","usageReqs":"请求","usageInput":"输入","usageOutput":"输出","usageTotal":"总计","usageSum":"📋 合计","usageLoadFail":"加载失败: ","periodAll":"全部","periodWeek":"本周","periodToday":"今日","clearConfirm":"确定清空全部用量数据？此操作不可撤销。","cleared":"已清空","clearFail":"清空失败","configSaved":"配置已保存","saveConfigFail":"保存失败","parseFail":"解析失败，请检查 cURL 格式","parsing":"解析中...","parseOk":"解析成功","testConn":"测试连接","addAcct":"添加账号","connOk":"连接成功: ","connFail":"连接失败: ","acctAdded":"账号已添加","pasteCurl":"请粘贴 cURL 命令","pasteCookie":"请粘贴 Cookie 字符串","fieldsRequired":"请填写所有字段","filledFields":"已填充","filledFields2":"个字段","filledFields3":"缺少","filledFields4":"个","noValidFields":"未识别到有效字段","apiKeysLabel":"多个 Key 用逗号分隔","apiKeysPH":"sk-key1, sk-key2, sk-key3","saveConfig":"保存配置","mimoDesc":"小米 MiMo 模型 OpenAI 兼容 API","keysSaved":"配置已保存","saving":"保存中...","passthroughLabel":"工具透传模式","passthroughHint":"跳过格式说明书，直接嵌入原始工具定义（适合 Roo Code / Cline）","adminPwdLabel":"管理员密码","adminPwdPH":"默认 admin，修改后刷新需重新登录","compressModeLabel":"上下文压缩模式","compressModeHint":"开启=LLM摘要压缩（保留关键信息），关闭=滑动窗口裁剪（直接丢弃旧消息）。阈值均为80%。","howToGet":"如何获取？","step1":"登录 ","step2":"按 F12 → Network 标签","step3":"发一条消息，找到 ","step4":"右键 → Copy as cURL，粘贴到下方","cookieHint":"从浏览器 Cookie 中获取以下三个值：","cookiePH":"粘贴整段 Cookie，如: serviceToken=\"xxx\"; userId=\"123\"; xiaomichatbot_ph=\"abc\"","pasteOrFill":"粘贴或从上方自动填充","refresh2":"刷新","clearUsage":"清空","cookiePH2":"粘贴整段 Cookie，如: serviceToken=\"xxx\"; userId=123; xiaomichatbot_ph=\"yyy\"","pasteST":"粘贴 serviceToken","pasteUID":"粘贴 userId","pastePH":"粘贴 xiaomichatbot_ph","parseFailMsg":"解析失败，请检查 cURL 格式","parseOkMsg":"解析成功","testConnBtn":"测试连接","addAcctBtn":"添加账号","reqFailMsg":"请求失败","connOkMsg":"连接成功: ","connFailMsg":"连接失败: ","filledMsg":"已填充 ","filledMsg2":" 个字段","filledMsg3":"（缺少 ","filledMsg4":" 个）","noValidFieldsMsg":"未识别到有效字段","fieldsRequiredMsg":"请填写所有字段","saveFailMsg":"保存失败","noAcctsMsg":"暂无配置账号","loadFailMsg":"加载失败","testingMsg":"测试中...","validMsg":"✅ 有效: ","cleanupFailMsg":"清理失败: ","noDataMsg":"暂无用量数据","clearFailMsg":"清空失败: ","allValidMsg":" 有效","testingBtn":"测试","deleteBtn":"删除","unknown":"未知","cookieHint2":"或直接粘贴整段 Cookie 字符串（用 ; 分隔），点\"解析填充\"自动拆分"},
-en:{"curl":"cURL","cookie":"Cookie","accounts":"Accounts","apikey":"API Key","usage":"Usage","parseCurl":"Parse cURL","parseFill":"Parse & Fill ↓","saveAcct":"Save Account","verifyBtn":"Verifying...","saved":"Saved","saveFail":"Save Failed","reqFail":"Request Failed","refresh":"Refresh","testAll":"Test All","cleanupSessions":"Cleanup Old Sessions","noAccts":"No accounts configured","valid":"✅ Active","notVerified":"⚪ Not Verified","test":"Test","delete":"Delete","loadFail":"Load Failed","testing":"Testing...","testFail":"Test Failed","noAcctTest":"No accounts to test","allTestDone":"valid","cleanup":"Cleaning...","cleanupFail":"Cleanup failed: ","unknown":"unknown","deleteConfirm":"Delete this account?","deleted":"Deleted","deleteFail":"Delete Failed","usageNoData":"No usage data","usageModel":"Model","usageReqs":"Requests","usageInput":"Input","usageOutput":"Output","usageTotal":"Total","usageSum":"📋 Total","usageLoadFail":"Load failed: ","periodAll":"All","periodWeek":"This Week","periodToday":"Today","clearConfirm":"Clear all usage data? This cannot be undone.","cleared":"Cleared","clearFail":"Clear failed","configSaved":"Config saved","saveConfigFail":"Save failed","parseFail":"Parse failed, check cURL format","parsing":"Parsing...","parseOk":"Parsed","testConn":"Test Connection","addAcct":"Add Account","connOk":"Connected: ","connFail":"Connection failed: ","acctAdded":"Account added","pasteCurl":"Please paste cURL command","pasteCookie":"Please paste Cookie string","fieldsRequired":"Please fill all fields","filledFields":"Filled","filledFields2":"field(s)","filledFields3":"missing","filledFields4":"","noValidFields":"No valid fields found","apiKeysLabel":"Separate multiple keys with commas","apiKeysPH":"sk-key1, sk-key2, sk-key3","saveConfig":"Save Config","mimoDesc":"Xiaomi MiMo OpenAI-compatible API","keysSaved":"Config saved","saving":"Saving...","passthroughLabel":"Tool Passthrough Mode","passthroughHint":"Skip format instructions, embed raw tool definitions (suitable for Roo Code / Cline)","adminPwdLabel":"Admin Password","adminPwdPH":"Default admin, refresh to re-login after change","compressModeLabel":"Context Compression Mode","compressModeHint":"ON=LLM summary compression (preserves key info), OFF=sliding window truncation (drops old messages). Both trigger at 80% threshold.","howToGet":"How to get?","step1":"Login ","step2":"Press F12 → Network tab","step3":"Send a message, find the ","step4":"Right-click → Copy as cURL, paste below","cookieHint":"Get these 3 values from browser Cookies:","cookiePH":"Paste full cookie, e.g: serviceToken=\"xxx\"; userId=\"123\"; xiaomichatbot_ph=\"abc\"","pasteOrFill":"Paste or auto-fill from above","refresh2":"Refresh","clearUsage":"Clear","cookiePH2":"Paste full cookie, e.g: serviceToken=\"xxx\"; userId=123; xiaomichatbot_ph=\"yyy\"","pasteST":"Paste serviceToken","pasteUID":"Paste userId","pastePH":"Paste xiaomichatbot_ph","parseFailMsg":"Parse failed, check cURL format","parseOkMsg":"Parsed","testConnBtn":"Test Connection","addAcctBtn":"Add Account","reqFailMsg":"Request failed","connOkMsg":"Connected: ","connFailMsg":"Connection failed: ","filledMsg":"Filled ","filledMsg2":" field(s)","filledMsg3":" (missing ","filledMsg4":")","noValidFieldsMsg":"No valid fields found","fieldsRequiredMsg":"Please fill all fields","saveFailMsg":"Save failed","noAcctsMsg":"No accounts configured","loadFailMsg":"Load failed","testingMsg":"Testing...","validMsg":"✅ Active: ","cleanupFailMsg":"Cleanup failed: ","noDataMsg":"No usage data","clearFailMsg":"Clear failed: ","allValidMsg":" valid","testingBtn":"Test","deleteBtn":"Delete","unknown":"unknown","cookieHint2":"Or paste the full Cookie string (separated by ;), click \"Parse & Fill\" to auto-split"}};
+var _I={zh:{"curl":"cURL","cookie":"***","accounts":"账号","apikey":"***","usage":"用量统计","parseCurl":"解析 cURL","parseFill":"解析填充 ↓","saveAcct":"保存账号","verifyBtn":"验证中...","saved":"已保存","saveFail":"保存失败","reqFail":"请求失败","refresh":"刷新","testAll":"测试全部","cleanupSessions":"清理过期会话","noAccts":"暂无配置账号","valid":"✅ 有效","notVerified":"⚪ 未验证","test":"测试","delete":"删除","loadFail":"加载失败","testing":"测试中...","testFail":"测试失败","noAcctTest":"无账号可测试","allTestDone":"有效","cleanup":"清理中...","cleanupFail":"清理失败: ","unknown":"未知","deleteConfirm":"确定删除此账号？","deleted":"已删除","deleteFail":"删除失败","usageNoData":"暂无用量数据","usageModel":"模型","usageReqs":"请求","usageInput":"输入","usageOutput":"输出","usageTotal":"总计","usageSum":"📋 合计","usageLoadFail":"加载失败: ","periodAll":"全部","periodWeek":"本周","periodToday":"今日","clearConfirm":"确定清空全部用量数据？此操作不可撤销。","cleared":"已清空","clearFail":"清空失败","configSaved":"配置已保存","saveConfigFail":"保存失败","parseFail":"解析失败，请检查 cURL 格式","parsing":"解析中...","parseOk":"解析成功","testConn":"测试连接","addAcct":"添加账号","connOk":"连接成功: ","connFail":"连接失败: ","acctAdded":"账号已添加","pasteCurl":"请粘贴 cURL 命令","pasteCookie":"请粘贴 Cookie 字符串","fieldsRequired":"请填写所有字段","filledFields":"已填充","filledFields2":"个字段","filledFields3":"缺少","filledFields4":"个","noValidFields":"未识别到有效字段","apiKeysLabel":"多个 Key 用逗号分隔","apiKeysPH":"sk-key1, sk-key2, sk-key3","saveConfig":"保存配置","mimoDesc":"小米 MiMo 模型 OpenAI 兼容 API","keysSaved":"配置已保存","saving":"保存中...","passthroughLabel":"工具透传模式","passthroughHint":"跳过格式说明书，直接嵌入原始工具定义（适合 Roo Code / Cline）","adminPwdLabel":"管理员密码","adminPwdPH":"默认 admin，修改后刷新需重新登录","compressModeLabel":"上下文压缩模式","compressModeHint":"开启=LLM摘要压缩（保留关键信息），关闭=滑动窗口裁剪（直接丢弃旧消息）。阈值均为80%。","howToGet":"如何获取？","step1":"登录 ","step2":"按 F12 → Network 标签","step3":"发一条消息，找到 ","step4":"右键 → Copy as cURL，粘贴到下方","cookieHint":"从浏览器 Cookie 中获取以下三个值：","cookiePH":"粘贴整段 Cookie，如: serviceToken=\"xxx\"; userId=\"123\"; xiaomichatbot_ph=\"abc\"","pasteOrFill":"粘贴或从上方自动填充","refresh2":"刷新","clearUsage":"清空","cookiePH2":"粘贴整段 Cookie，如: serviceToken=\"xxx\"; userId=123; xiaomichatbot_ph=\"yyy\"","pasteST":"粘贴 serviceToken","pasteUID":"粘贴 userId","pastePH":"粘贴 xiaomichatbot_ph","parseFailMsg":"解析失败，请检查 cURL 格式","parseOkMsg":"解析成功","testConnBtn":"测试连接","addAcctBtn":"添加账号","reqFailMsg":"请求失败","connOkMsg":"连接成功: ","connFailMsg":"连接失败: ","filledMsg":"已填充 ","filledMsg2":" 个字段","filledMsg3":"（缺少 ","filledMsg4":" 个）","noValidFieldsMsg":"未识别到有效字段","fieldsRequiredMsg":"请填写所有字段","saveFailMsg":"保存失败","noAcctsMsg":"暂无配置账号","loadFailMsg":"加载失败","testingMsg":"测试中...","validMsg":"✅ 有效: ","cleanupFailMsg":"清理失败: ","noDataMsg":"暂无用量数据","clearFailMsg":"清空失败: ","allValidMsg":" 有效","testingBtn":"测试","deleteBtn":"删除","unknown":"未知","cookieHint2":"或直接粘贴整段 Cookie 字符串（用 ; 分隔），点\"解析填充\"自动拆分",
+"settings":"设置","secKeys":"接口密钥","secPwd":"管理密码","secBehavior":"行为","secSummary":"摘要模型","secLogs":"运行日志",
+"pwdStableHint":"出于稳定考虑，密码只在你显式修改时才改变，留空即保持不变，不会自动修改。",
+"newPwdLabel":"新密码","newPwdPH":"留空不修改","confirmPwdLabel":"确认新密码","confirmPwdPH":"再输入一次","changePwdBtn":"修改密码",
+"pwdEmpty":"请输入新密码","pwdMismatch":"两次输入的密码不一致","pwdChanged":"密码已修改（下次登录生效）","pwdChangeFail":"密码修改失败",
+"logDateLabel":"日期","logLinesLabel":"行数","logRefresh":"刷新","logEmpty":"暂无日志，点击“刷新”加载","logFail":"日志加载失败","logMeta":"日志文件: "},
+en:{"curl":"cURL","cookie":"***","accounts":"Accounts","apikey":"***","usage":"Usage","parseCurl":"Parse cURL","parseFill":"Parse & Fill ↓","saveAcct":"Save Account","verifyBtn":"Verifying...","saved":"Saved","saveFail":"Save Failed","reqFail":"Request Failed","refresh":"Refresh","testAll":"Test All","cleanupSessions":"Cleanup Old Sessions","noAccts":"No accounts configured","valid":"✅ Active","notVerified":"⚪ Not Verified","test":"Test","delete":"Delete","loadFail":"Load Failed","testing":"Testing...","testFail":"Test Failed","noAcctTest":"No accounts to test","allTestDone":"valid","cleanup":"Cleaning...","cleanupFail":"Cleanup failed: ","unknown":"unknown","deleteConfirm":"Delete this account?","deleted":"Deleted","deleteFail":"Delete Failed","usageNoData":"No usage data","usageModel":"Model","usageReqs":"Requests","usageInput":"Input","usageOutput":"Output","usageTotal":"Total","usageSum":"📋 Total","usageLoadFail":"Load failed: ","periodAll":"All","periodWeek":"This Week","periodToday":"Today","clearConfirm":"Clear all usage data? This cannot be undone.","cleared":"Cleared","clearFail":"Clear failed","configSaved":"Config saved","saveConfigFail":"Save failed","parseFail":"Parse failed, check cURL format","parsing":"Parsing...","parseOk":"Parsed","testConn":"Test Connection","addAcct":"Add Account","connOk":"Connected: ","connFail":"Connection failed: ","acctAdded":"Account added","pasteCurl":"Please paste cURL command","pasteCookie":"Please paste Cookie string","fieldsRequired":"Please fill all fields","filledFields":"Filled","filledFields2":"field(s)","filledFields3":"missing","filledFields4":"","noValidFields":"No valid fields found","apiKeysLabel":"Separate multiple keys with commas","apiKeysPH":"sk-key1, sk-key2, sk-key3","saveConfig":"Save Config","mimoDesc":"Xiaomi MiMo OpenAI-compatible API","keysSaved":"Config saved","saving":"Saving...","passthroughLabel":"Tool Passthrough Mode","passthroughHint":"Skip format instructions, embed raw tool definitions (suitable for Roo Code / Cline)","adminPwdLabel":"Admin Password","adminPwdPH":"Default admin, refresh to re-login after change","compressModeLabel":"Context Compression Mode","compressModeHint":"ON=LLM summary compression (preserves key info), OFF=sliding window truncation (drops old messages). Both trigger at 80% threshold.","howToGet":"How to get?","step1":"Login ","step2":"Press F12 → Network tab","step3":"Send a message, find the ","step4":"Right-click → Copy as cURL, paste below","cookieHint":"Get these 3 values from browser Cookies:","cookiePH":"Paste full cookie, e.g: serviceToken=\"xxx\"; userId=\"123\"; xiaomichatbot_ph=\"abc\"","pasteOrFill":"Paste or auto-fill from above","refresh2":"Refresh","clearUsage":"Clear","cookiePH2":"Paste full cookie, e.g: serviceToken=\"xxx\"; userId=123; xiaomichatbot_ph=\"yyy\"","pasteST":"Paste serviceToken","pasteUID":"Paste userId","pastePH":"Paste xiaomichatbot_ph","parseFailMsg":"Parse failed, check cURL format","parseOkMsg":"Parsed","testConnBtn":"Test Connection","addAcctBtn":"Add Account","reqFailMsg":"Request failed","connOkMsg":"Connected: ","connFailMsg":"Connection failed: ","filledMsg":"Filled ","filledMsg2":" field(s)","filledMsg3":" (missing ","filledMsg4":")","noValidFieldsMsg":"No valid fields found","fieldsRequiredMsg":"Please fill all fields","saveFailMsg":"Save failed","noAcctsMsg":"No accounts configured","loadFailMsg":"Load failed","testingMsg":"Testing...","validMsg":"✅ Active: ","cleanupFailMsg":"Cleanup failed: ","noDataMsg":"No usage data","clearFailMsg":"Clear failed: ","allValidMsg":" valid","testingBtn":"Test","deleteBtn":"Delete","unknown":"unknown","cookieHint2":"Or paste the full Cookie string (separated by ;), click \"Parse & Fill\" to auto-split",
+"settings":"Settings","secKeys":"API Keys","secPwd":"Admin Password","secBehavior":"Behavior","secSummary":"Summary Model","secLogs":"Runtime Logs",
+"pwdStableHint":"For stability, the password only changes when you explicitly modify it. Leave blank to keep it unchanged — it will never be changed automatically.",
+"newPwdLabel":"New Password","newPwdPH":"Leave blank to keep","confirmPwdLabel":"Confirm New Password","confirmPwdPH":"Type again","changePwdBtn":"Change Password",
+"pwdEmpty":"Please enter a new password","pwdMismatch":"Passwords do not match","pwdChanged":"Password changed (takes effect on next login)","pwdChangeFail":"Failed to change password",
+"logDateLabel":"Date","logLinesLabel":"Lines","logRefresh":"Refresh","logEmpty":"No logs yet, click Refresh to load","logFail":"Failed to load logs","logMeta":"Log file: "}};
 function _(k){return (_I[_lang]||_I.zh)[k]||k}
+function applyI18n(){document.querySelectorAll('[data-i18n]').forEach(function(el){var k=el.getAttribute('data-i18n');if(k)el.textContent=_(k)});document.querySelectorAll('[data-i18n-ph]').forEach(function(el){var k=el.getAttribute('data-i18n-ph');if(k)el.placeholder=_(k)})}
 function toggleLang(){_lang=_lang==='zh'?'en':'zh';localStorage.setItem('mimo_lang',_lang);$id('langBtn').textContent=_lang==='zh'?'🌐 EN':'🌐 中';applyI18n()}
-function applyI18n(){document.querySelectorAll('[data-i18n]').forEach(function(el){var k=el.getAttribute('data-i18n');if(k)el.textContent=_(k)});document.querySelectorAll('[data-i18n-ph]').forEach(function(el){var k=el.getAttribute('data-i18n-ph');if(k)el.placeholder=_(k)});document.querySelector('.header p').textContent=_('mimoDesc');var tabs=document.querySelectorAll('.tab');var tkeys=['curl','cookie','accounts','apikey','usage'];for(var i=0;i<5&&i<tabs.length;i++)tabs[i].textContent=_(tkeys[i])}
-document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textContent=_lang==='zh'?'🌐 EN':'🌐 中';applyI18n()});
+
+        // === MiuiX 主题（浅色 / 深色） ===
+        function toggleTheme() {
+            const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', cur);
+            localStorage.setItem('mimo_theme', cur);
+            $id('themeBtn').textContent = cur === 'dark' ? '☀️' : '🌙';
+        }
+        (function initTheme() {
+            const saved = localStorage.getItem('mimo_theme');
+            const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            const theme = saved || (prefersDark ? 'dark' : 'light');
+            document.documentElement.setAttribute('data-theme', theme);
+            document.addEventListener('DOMContentLoaded', function () {
+                $id('themeBtn').textContent = theme === 'dark' ? '☀️' : '🌙';
+                $id('langBtn').textContent = _lang === 'zh' ? '🌐 EN' : '🌐 中';
+                applyI18n();
+            });
+        })();
 
         let cfg = { api_keys: '', mimo_accounts: [] }, parsed = null;
 
@@ -323,17 +543,28 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
         function showStatus(id, type, msg) {
             $id(id).innerHTML = `<div class="status ${type}">${msg}</div>`;
         }
-        function switchTab(t) {
-            document.querySelectorAll('.tab').forEach((el, i) => {
-                el.className = 'tab' + (['curl','cookie','accounts','apikey','usage'][i] === t ? ' active' : '');
-            });
-            document.querySelectorAll('.tab-panel').forEach(p => p.className = 'tab-panel');
-            $id('panel-' + t).className = 'tab-panel active';
-            if (t === 'accounts') loadAccounts();
-            if (t === 'usage') loadUsage();
+        function jumpTo(id) {
+            const el = $id(id);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
+        document.addEventListener('DOMContentLoaded', function () {
+            // 滚动监听：高亮当前区块对应的跳转项（平铺页无需切换，仅导航）
+            const items = document.querySelectorAll('.jump-item');
+            const map = {};
+            items.forEach(el => { map[el.getAttribute('data-target')] = el; });
+            const obs = new IntersectionObserver(function (entries) {
+                entries.forEach(function (e) {
+                    if (e.isIntersecting) {
+                        items.forEach(x => x.classList.remove('active'));
+                        const t = map[e.target.id];
+                        if (t) t.classList.add('active');
+                    }
+                });
+            }, { rootMargin: '-80px 0px -55% 0px' });
+            document.querySelectorAll('.panel').forEach(p => obs.observe(p));
+        });
 
-        // === 加载配置（仅 API Keys） ===
+        // === 加载配置（设置页） ===
         async function loadConfig() {
             try {
                 const r = await fetch('/api/config');
@@ -341,16 +572,25 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 $id('apiKeys').value = cfg.api_keys || '';
                 $id('passthroughToggle').checked = !!cfg.tools_passthrough;
                 $id('compressModeToggle').checked = cfg.compression_mode === 'compress';
-                $id('adminPassword').value = cfg.admin_password || '';
+                // 密码永不回填输入框（防误改）；修改密码走专用表单
+                $id('summaryApiUrl').value = cfg.summary_api_url || '';
+                $id('summaryModel').value = cfg.summary_model || '';
+                $id('summaryApiKey').value = cfg.summary_api_key || '';
+                const n = (cfg.mimo_accounts || []).length;
+                const sb = $id('sbText');
+                if (sb) sb.textContent = (n ? _('accounts') + ' ' + n : _('noAcctsMsg'));
             } catch (e) {}
         }
 
-        // === API Keys ===
+        // === 保存配置（绝不携带真实密码：掩码=保持不变，防自动改密码） ===
         async function saveKeys() {
             cfg.api_keys = $id('apiKeys').value;
             cfg.tools_passthrough = $id('passthroughToggle').checked;
             cfg.compression_mode = $id('compressModeToggle').checked ? 'compress' : 'truncation';
-            cfg.admin_password = $id('adminPassword').value || 'admin';
+            cfg.admin_password = '***'; // 掩码哨兵=保留原密码
+            cfg.summary_api_url = $id('summaryApiUrl').value;
+            cfg.summary_model = $id('summaryModel').value;
+            cfg.summary_api_key = $id('summaryApiKey').value;
             try {
                 await fetch('/api/config', {
                     method: 'POST',
@@ -361,6 +601,55 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 setTimeout(() => $id('keysResult').innerHTML = '', 2000);
             } catch (e) {
                 showStatus('keysResult', 'err', _('saveConfigFail'));
+            }
+        }
+
+        // === 显式修改密码（只有点这个按钮才会改密码） ===
+        async function changePassword() {
+            const np = $id('newPassword').value;
+            const cf = $id('confirmPassword').value;
+            if (!np) { toast(_('pwdEmpty'), true); return; }
+            if (np !== cf) { toast(_('pwdMismatch'), true); return; }
+            try {
+                const r = await fetch('/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ admin_password: np })
+                });
+                if (!r.ok) throw new Error(r.status);
+                $id('newPassword').value = '';
+                $id('confirmPassword').value = '';
+                toast(_('pwdChanged'));
+            } catch (e) { toast(_('pwdChangeFail') + ': ' + e.message, true); }
+        }
+
+        // === 运行日志查看 ===
+        function escHtml(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+        function renderLog(lines) {
+            return (lines || []).map(function (l) {
+                let h = escHtml(l);
+                const m = l.match(/\b(ERROR|WARNING|INFO|DEBUG)\b/);
+                if (m) h = '<span class="lv-' + m[1] + '">' + h + '</span>';
+                return h;
+            }).join('\n');
+        }
+        async function loadLogs() {
+            const dateSel = $id('logDate');
+            const date = dateSel.value || '';
+            const n = $id('logLines').value || '200';
+            try {
+                const r = await fetch('/api/logs?lines=' + n + (date ? '&date=' + date : ''));
+                const d = await r.json();
+                if (dateSel.options.length <= 1 && d.available && d.available.length) {
+                    dateSel.innerHTML = d.available.slice().reverse().map(function (x) {
+                        return '<option value="' + x + '"' + (x === d.date ? ' selected' : '') + '>' + x + '</option>';
+                    }).join('');
+                }
+                $id('logView').innerHTML = d.lines.length ? renderLog(d.lines) : '<span style="color:#8B93A1">' + _('logEmpty') + '</span>';
+                $id('logMeta').textContent = _('logMeta') + d.file + ' · ' + (d.lines.length) + ' 行 · 保留 ' + d.keep_days + ' 天';
+                const v = $id('logView'); v.scrollTop = v.scrollHeight;
+            } catch (e) {
+                $id('logView').innerHTML = '<span class="lv-ERROR">' + _('logFail') + ': ' + escHtml(e.message) + '</span>';
             }
         }
 
@@ -380,8 +669,8 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 $id('curlResult').innerHTML = `
                     <div class="status ok">${_("parseOkMsg")} — ID: ${parsed.user_id}</div>
                     <div class="btn-group">
-                        <button class="btn-outline" onclick="testParsed()">${_("testConnBtn")}</button>
-                        <button class="btn-success" onclick="saveParsed()">${_("addAcctBtn")}</button>
+                        <button class="btn btn-soft" onclick="testParsed()">${_("testConnBtn")}</button>
+                        <button class="btn btn-primary" onclick="saveParsed()">${_("addAcctBtn")}</button>
                     </div>
                     <div id="testResult"></div>
                 `;
@@ -421,7 +710,7 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 toast(_('acctAdded'));
                 loadConfig();
             } catch (e) { toast(_('saveFail'), true); }
-            finally { btn.disabled = false; btn.textContent = _('acctBtn'); }
+            finally { btn.disabled = false; btn.textContent = _('addAcctBtn'); }
         }
 
         // === Cookie 解析 ===
@@ -437,7 +726,6 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 if (eq === -1) continue;
                 let key = p.substring(0, eq).trim();
                 let val = p.substring(eq + 1).trim();
-                // 去掉首尾引号
                 if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
                     val = val.slice(1, -1);
                 }
@@ -485,26 +773,26 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 const d = await r.json();
                 const el = $id('accounts');
                 if (!d.accounts || !d.accounts.length) {
-                    el.innerHTML = '<div class="empty">'+_('noAcctsMsg')+'</div>';
+                    el.innerHTML = '<div class="empty"><div class="icon">👤</div>'+_('noAcctsMsg')+'</div>';
                     return;
                 }
                 el.innerHTML = d.accounts.map((a, i) => `
                     <div class="account">
                         <div class="info-line">
-                            <span class="status-dot" style="background:${a.is_valid ? '#22c55e' : '#64748b'}"></span>
+                            <span class="status-dot" style="background:${a.is_valid ? 'var(--ok)' : 'var(--text-3)'}"></span>
                             <b>userId:</b> <code>${a.user_id}</code>
-                            ${a.is_valid ? '<span style="color:#22c55e;margin-left:8px;font-size:12px">'+_('valid')+'</span>' : '<span style="color:#94a3b8;margin-left:8px;font-size:12px">'+_('notVerified')+'</span>'}
-                            ${a.last_test ? '<span style="color:var(--text-muted);margin-left:4px;font-size:11px">· ' + a.last_test + '</span>' : ''}
+                            ${a.is_valid ? '<span class="chip chip-ok">'+_('valid')+'</span>' : '<span class="chip chip-idle">'+_('notVerified')+'</span>'}
+                            ${a.last_test ? '<span style="color:var(--text-3);font-size:11px">· ' + a.last_test + '</span>' : ''}
                         </div>
                         <div class="info-line"><b>token:</b> <code>${a.token_masked}</code></div>
                         <div class="actions">
-                            <button class="btn-outline" onclick="testAcct(${i})">${_("testingBtn")}</button>
-                            <button class="btn-danger" onclick="delAcct(${i})">${_("deleteBtn")}</button>
+                            <button class="btn btn-soft" style="padding:7px 16px;font-size:12.5px" onclick="testAcct(${i})">${_("testingBtn")}</button>
+                            <button class="btn btn-danger" style="padding:7px 16px;font-size:12.5px" onclick="delAcct(${i})">${_("deleteBtn")}</button>
                         </div>
                     </div>
                 `).join('');
             } catch (e) {
-                $id('accounts').innerHTML = '<div class="empty">'+_('loadFailMsg')+'</div>';
+                $id('accounts').innerHTML = '<div class="empty"><div class="icon">⚠️</div>'+_('loadFailMsg')+'</div>';
             }
         }
 
@@ -519,7 +807,7 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 loadAccounts();
             } catch (e) { toast(_('testFail'), true); }
             btn.disabled = false;
-            btn.textContent = _('testBtn');
+            btn.textContent = _('testingBtn');
         }
 
         async function testAll() {
@@ -608,13 +896,13 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
                 html += '</tbody></table></div>';
                 $id('usageContent').innerHTML = html;
             } catch (e) {
-                $id('usageContent').innerHTML = '<div class="usage-empty">'+_('loadFailMsg')+': ' + e.message + '</div>';
+                $id('usageContent').innerHTML = '<div class="usage-empty"><div class="icon">⚠️</div>'+_('loadFailMsg')+': ' + e.message + '</div>';
             }
         }
         function switchPeriod(p) {
             usagePeriod = p;
-            document.querySelectorAll('#panel-usage .period-btn[data-p]').forEach(b => b.className = 'period-btn');
-            document.querySelector('#panel-usage .period-btn[data-p="'+p+'"]').className = 'period-btn active';
+            document.querySelectorAll('#panel-usage .period-btn[data-p]').forEach(b => b.classList.remove('active'));
+            document.querySelector('#panel-usage .period-btn[data-p="'+p+'"]').classList.add('active');
             loadUsage();
         }
         async function clearUsage() {
@@ -642,8 +930,11 @@ document.addEventListener('DOMContentLoaded',function(){$id('langBtn').textConte
         }
         loadVersion();
 
-        // === 初始化 ===
+        // === 初始化（平铺页：全部区块一次性加载） ===
         loadConfig();
+        loadAccounts();
+        loadUsage();
+        loadLogs();
     </script>
 </body>
 </html>
