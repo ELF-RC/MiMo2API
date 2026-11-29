@@ -1,210 +1,138 @@
 # MiMo2API
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-teal)](https://fastapi.tiangolo.com/)
+[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-Convert **Xiaomi MiMo AI Studio** web chat into an **OpenAI-compatible API**, with multimodal support (text + images + files), function calling, Anthropic Messages API, and multi-account load balancing.
-
-本项目基于原[mimo2api](https://github.com/Water008/MiMo2API) 修改。
-本项目所修改代码均为ai完成，不含任何一句人工代码，望周知！
+Turn the **Xiaomi MiMo AI Studio** web chat into an **OpenAI-compatible API**, with multimodal input (text + images + files), function calling, deep reasoning, and multi-account load balancing.
 
 > 📖 [中文版本](README.md)
 
-> **💡 TTS speech synthesis and ASR speech recognition are now merged into the main branch!** Use the `main` branch for full functionality.
+Forked from https://github.com/Fly143/MiMo2API
 
 ## Table of Contents
 
 - [Features](#features)
-- [Architecture](#architecture)
 - [Quick Start](#quick-start)
-  - [One-Click Deploy](#one-click-deploy)
-  - [Manual Install](#manual-install)
-- [Authentication](#authentication)
-  - [Method 1: Cookie Import](#method-1-cookie-import)
-  - [Method 2: cURL Import](#method-2-curl-import)
-  - [Multi-Account Management](#multi-account-management)
+- [Admin Panel](#admin-panel)
+- [Credentials](#credentials)
 - [API Usage](#api-usage)
-  - [List Models](#1-list-models)
-  - [Text Chat](#2-text-chat)
-  - [Streaming Chat](#3-streaming-chat)
-  - [Multimodal (Vision)](#4-multimodal-vision)
-  - [File Upload (Text Files)](#5-file-upload-text-files)
-  - [Function Calling](#6-function-calling)
-  - [Deep Thinking](#7-deep-thinking)
-  - [Model Discovery & Refresh](#8-model-discovery--refresh)
-- [Anthropic Messages API](#9-anthropic-messages-api)
-- [TTS Speech Synthesis](#tts-speech-synthesis)
-- [ASR Speech Recognition](#asr-speech-recognition)
-- [Responses API](#responses-api)
-- [Tool Calling Details](#tool-calling-details)
-- [Management Commands](#management-commands)
-- [Project Structure](#project-structure)
-- [Configuration Reference](#configuration-reference)
-- [Dependencies](#dependencies)
-- [Limitations & Known Issues](#limitations--known-issues)
+- [TTS](#tts)
+- [ASR](#asr)
+- [Project Layout](#project-layout)
+- [Configuration](#configuration)
+- [Runtime Data](#runtime-data)
+- [Limitations](#limitations)
 - [FAQ](#faq)
 - [License](#license)
 
 ## Features
 
-- **OpenAI Fully Compatible** — Standard `/v1/chat/completions` (streaming/non-streaming), `/v1/models`, `/v1/models/{id}` endpoints, works with any OpenAI client (ChatBox, NextChat, LobeChat, etc.)
-- **Anthropic Messages API** — Full support for `/v1/messages` (streaming/non-streaming) + count_tokens + batches CRUD + message_get, 9 Anthropic endpoints total, compatible with RikkaHub and other Anthropic clients
-- **Function Calling** — 6 extraction strategies covering MiMoML (`<|MiMoML|tool_calls>`), `<antml:invoke>`, TOOL_CALL tags, JSON, `<invoke>` XML, and `<function_call>` XML, with automatic response cleanup; non-streaming requests execute tools server-side (built-in `list_files` / `shell`, extensible) and return results as message content
-- **Streaming Sieve** — Real-time separation of content and tool call data during streaming, clients receive output progressively without buffering the full response
-- **Multimodal** — omni models support image input (URL, base64), auto-completing the 3-step upload flow (genUploadInfo → PUT → resource/parse); all models support text file upload (.md / .txt etc.) via MiMo's native upload pipeline
-- **Deep Thinking** — Reasoning effort parameter support, automatic `<think>` tag separation in output
-- **Multi-Account Pool** — Admin panel for configuring multiple MiMo accounts, round-robin load balancing, automatic failover
-- **Dynamic Model Discovery** — Real-time model list fetched from MiMo official API at startup, no manual maintenance
-- **Context Compression** — Auto-compress middle history into summary when conversation gets too long (preserves recent ~20K tokens), avoiding direct message dropping
-- **Credential Management** — Support for Cookie import and cURL import configuration methods
-- **CORS Fully Open** — Cross-origin access from any source
-- **TTS Speech Synthesis** — Compatible with OpenAI `/v1/audio/speech` endpoint, supports 8 preset voices, voicedesign custom voice, and voiceclone voice cloning
-- **ASR Speech Recognition** — Compatible with OpenAI Whisper `/v1/audio/transcriptions` endpoint, supports Chinese/English and dialect recognition with automatic language detection
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────────┐
-│                  OpenAI Compatible Client                  │
-│            (ChatBox / LobeChat / curl / SDK)              │
-└───────────────┬──────────────────────────────────────────┘
-                │  /v1/chat/completions
-                ▼
-┌──────────────────────────────────────────────────────────┐
-│                     MiMo2API (FastAPI)                      │
-│  ┌─────────┐  ┌──────────────┐  ┌──────────────────────┐ │
-│  │ routes  │  │ tool_sieve │  │  tool_call   │  │     mimo_client      │ │
-│  │ (API)   │──│ (streaming  │──│ (6-strategy   │──│ (HTTP/SSE proxy)      │ │
-│  │anthropic │  │ sieve)     │  │  extraction) │                      │ │
-│  │ (routes) │  │ anthropic  │  │    batch     │                      │ │
-│  └─────────┘  │ (fmt conv.) │  │ (storage)    │                      │ │
-│               └──────────────┘  └──────────────────────┘ │
-│  ┌─────────┐  ┌──────────────┐  ┌──────────────────────┐ │
-│  │ config  │  │    utils     │  │      models           │ │
-│  │ (multi-  │  │ (image up-   │  │ (OpenAI data models)  │ │
-│  │ account) │  │  load, etc.) │  │                      │ │
-│  └─────────┘  └──────────────┘  └──────────────────────┘ │
-└───────────────┬──────────────────────────────────────────┘
-                │  HTTPS (SSE)
-                ▼
-┌──────────────────────────────────────────────────────────┐
-│              MiMo API (aistudio.xiaomimimo.com)           │
-│              /open-apis/react/chat (SSE, v3)                 │
-└──────────────────────────────────────────────────────────┘
-```
+- **OpenAI compatible** — `/v1/chat/completions` (streaming and non-streaming), `/v1/models`, and the full `/v1/responses` surface; works with ChatBox, NextChat, LobeChat, OpenCode, and any OpenAI SDK/client
+- **Zero-install runtime** — FastAPI / uvicorn / httpx / pydantic and friends are vendored under `libs/`, prepended to `sys.path` at startup. **No `pip install` needed**; `python3 main.py` is enough
+- **Function calling** — six extraction strategies (MiMoML, `<antml:invoke>`, `TOOL_CALL`, JSON, XML, `<function_call>`), native upstream `toolCalls` preferred, residual markup cleaned up
+- **Tool ownership split** — tools the client declared are returned as standard `tool_calls`; built-in `list_files` / `shell` / `contexts_tool` run server-side and their results become the reply (non-streaming) or are fed back in later turns (streaming)
+- **Streaming sieve** — separates body text from tool-call markup in real time so clients can render incrementally
+- **Multimodal** — images (URL / base64) and text files go through the three-step upload flow (`genUploadInfo` → `PUT` → `resource/parse`) and are passed upstream as `multiMedias`
+- **Deep reasoning** — `reasoning_effort` is passed through; `thinking` blocks are split out into `reasoning` / `reasoning_content`
+- **Multi-account pool** — conversations are sticky-bound to accounts, so the same conversation always uses the same account, reducing rate limits
+- **Session continuation** — message fingerprints reuse the upstream `conversationId`; stale sessions are cleaned up in the background
+- **Context compression** — rolling summarization (optionally with an external summary model) or truncation for long histories
+- **TTS / ASR** — OpenAI `/v1/audio/speech` and `/v1/audio/transcriptions`
+- **Admin tooling** — account import/test, usage stats, runtime log viewer, light/dark admin UI
+- **Encrypted credentials** — sensitive fields are stored with Fernet (`enc:v1:` + `data/.secret_key`)
 
 ## Quick Start
 
-### One-Click Deploy
+Requirements: **Python 3.10+** (no third-party packages required).
 
 ```bash
-# Direct clone (recommended)
-git clone https://github.com/Fly143/MiMo2API.git
+git clone https://github.com/ELF-RC/MiMo2API.git
 cd MiMo2API
-chmod +x deploy.sh
-./deploy.sh
+python3 main.py
 ```
 
-After deployment, the service starts in **foreground**. See [Management Commands](#management-commands) below for background running.
+On first start the service will:
 
-### Docker
+1. create `data/config.json` (default API key `sk-mimo`, admin password `admin`) and the encryption key `data/.secret_key`
+2. discover the currently available upstream models
+3. serve at `http://localhost:8080`
+
+Background usage:
 
 ```bash
-docker run -d -p 8080:8080 -v $(pwd)/config.json:/app/config.json ghcr.io/fly143/mimo2api:latest
+nohup python3 main.py > mimo.log 2>&1 &
+pkill -f "python main.py"
 ```
 
-Or with docker-compose:
+## Admin Panel
 
-```yaml
-services:
-  mimo2api:
-    image: ghcr.io/fly143/mimo2api:latest
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./config.json:/app/config.json
-    restart: unless-stopped
-```
+| Item | Default |
+|------|---------|
+| URL | `http://localhost:8080` |
+| Username | `admin` (fixed) |
+| Password | `admin` (`data/config.json` → `admin_password`) |
+| API key | `sk-mimo` (`data/config.json` → `api_keys`) |
 
-> 💡 **TTS and ASR are now in main branch!**
+The browser shows an HTTP Basic login prompt; curl uses `-u admin:admin`. From the panel you can import/test/delete MiMo accounts (cookie or cURL), view usage stats and runtime logs, toggle themes, change the admin password, and configure the summary model.
 
-### Manual Install
+**Forgot the password** (or login keeps failing because `data/.secret_key` no longer matches `data/config.json`) — stop the service first, then:
 
 ```bash
-# 1. Create virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Create config file
-cp config.example.json config.json
-
-# 4. Start
-python main.py
+python3 reset_admin_password.py            # generate a random password
+python3 reset_admin_password.py newpass    # set a specific password
 ```
 
-After startup, visit: **http://localhost:8080**
+## Credentials
 
-## Authentication
+Open the admin panel to configure.
 
-Open the admin panel at http://localhost:8080 to configure.
+### Option 1: Cookie import
 
-### Method 1: Cookie Import
-
-1. Visit https://aistudio.xiaomimimo.com and log in
+1. Sign in at https://aistudio.xiaomimimo.com
 2. Open **DevTools** → **Application** → **Storage → Cookies**
-3. Find these three key cookies:
-   - `serviceToken` — Service credential (most important)
-   - `userId` — User ID (numeric)
-   - `xiaomichatbot_ph` — Session identifier
-4. Fill in the admin panel → Save
+3. Copy three cookies:
+   - `serviceToken` — the main credential
+   - `userId` — numeric user id
+   - `xiaomichatbot_ph` — session marker
+4. Paste them into the panel and save (a probe message is sent and its temporary conversation is deleted immediately)
 
-> **Tip:** serviceToken has a short validity (~24 hours) and must be re-imported after expiry.
+> **Auto-renewal:** `serviceToken` lasts about 24 hours. Add `passToken` (and optionally `cUserId`) to the account and the proxy will renew it shortly before expiry or on 401/403, with a cooldown and random delay to avoid replays of the login request.
 
-### Method 2: cURL Import
+### Option 2: cURL import
 
-1. Log in to aistudio.xiaomimimo.com
-2. Open **DevTools** → **Network** panel
-3. Send a message, find the `chat` request (SSE type)
-4. Right-click → **Copy as cURL**
-5. Paste into the admin panel → auto-parsed and saved
+1. Sign in at aistudio.xiaomimimo.com
+2. Open **DevTools** → **Network**, send a message, find the `chat` request (SSE)
+3. Right-click → **Copy as cURL**, paste into the panel
 
-### Multi-Account Management
+### Multiple accounts
 
-Support for adding **multiple accounts**, the proxy **auto-round-robins** between them:
-- Each request pulls the next account from the pool → reduces per-account rate limit risk
-- Support for connection testing, deletion, and replacing existing accounts
-- Duplicate imports for the same userId auto-update (no duplicates)
+- New conversations are assigned to the least-loaded account
+- A conversation stays on one account (sticky binding), avoiding context drift and per-account rate limits
+- Re-importing the same `userId` updates the account instead of duplicating it
+
+### Encrypted storage
+
+`serviceToken` / `userId` / `xiaomichatbot_ph` / `passToken` / `cUserId` / `admin_password` are encrypted at rest with **Fernet** (`enc:v1:` prefix); the key lives in `data/.secret_key`.
+
+- `data/` is git-ignored
+- `.secret_key` is generated on first save
+- **Back up `data/config.json` and `data/.secret_key` together** — without the key the ciphertext is unrecoverable
 
 ## API Usage
 
-### 1. List Models
+Every `/v1/*` endpoint accepts `Authorization: Bearer sk-mimo` or `x-api-key: sk-mimo`.
+
+### 1. List models
 
 ```bash
 curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-mimo"
 ```
 
-Returns the model list showing all currently available MiMo official models.
+The list is discovered live from `modelConfigListNg` at `https://aistudio.xiaomimimo.com/open-apis/bot/config`, grouped by chat / tts / asr and trimmed to the latest series in each group. `owned_by` marks the kind and `context_length` / `max_output_tokens` are included where known. Ultra models (fastchat gateway only) are listed when enabled upstream.
 
-### 2. Text Chat
-
-```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer sk-mimo" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5",
-    "messages": [
-      {"role": "user", "content": "Hello, please reply in Chinese"}
-    ]
-  }'
-```
-
-### 3. Streaming Chat
+### 2. Chat completion
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -212,20 +140,28 @@ curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "mimo-v2.5",
-    "messages": [
-      {"role": "user", "content": "Tell me a story"}
-    ],
-    "stream": true
+    "messages": [{"role": "user", "content": "Hello, answer in English"}]
   }'
 ```
 
-Returns standard SSE stream (`data: ...\n\n`), ending with `data: [DONE]\n\n`.
+### 3. Streaming
 
-### 4. Multimodal (Vision)
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-mimo" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mimo-v2.5",
+    "messages": [{"role": "user", "content": "Tell me a story"}],
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+```
 
-Requires **omni/v2.5** models. Two image formats supported:
+Standard SSE terminated by `data: [DONE]`. Supported OpenAI parameters include `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `reasoning_effort`, `passthrough`, and `stream_options.include_usage`; unsupported ones are ignored gracefully.
 
-**URL method:**
+### 4. Images
+
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer sk-mimo" \
@@ -242,31 +178,13 @@ curl http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-**Base64 method:**
-```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer sk-mimo" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5",
-    "messages": [{
-      "role": "user",
-      "content": [
-        {"type": "text", "text": "Describe this image"},
-        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."}}
-      ]
-    }]
-  }'
-```
+Base64 works the same way (`data:image/jpeg;base64,...`). The proxy performs the upload flow and passes `multiMedias` to the chat API.
 
-> **How it works:** The proxy auto-completes the 3-step upload flow: `genUploadInfo` to get signed URL → `PUT` to upload raw data → `resource/parse` to register parsing, then passes `multiMedias` into the chat API.
+### 5. Text files
 
-### 5. File Upload (Text Files)
-
-Supports uploading text files (`.md`, `.txt`, etc.); MiMo reads the file content and responds based on it:
+Supports `.txt`, `.md`, `.py`, `.json`, `.yaml`, etc. MiMo reads as much as its token budget allows:
 
 ```bash
-# Read file and encode as base64
 BASE64=$(base64 -w0 yourfile.md)
 
 curl http://localhost:8080/v1/chat/completions \
@@ -284,80 +202,12 @@ curl http://localhost:8080/v1/chat/completions \
   }"
 ```
 
-> **Supported formats:** `.txt`, `.md`, `.py`, `.json`, `.yaml` and other plain text files. Files go through MiMo's native upload flow (`mediaType: "file"`); MiMo reads the available portion based on the token budget.
+### 6. Function calling
 
-### 6. Function Calling
+The MiMo web API has no native function calling, so the proxy injects tool definitions, extracts calls with several strategies, and executes server-side tools:
 
-Tools fall into two categories:
-
-- **Built-in `search` / `scrape`** — executed natively by the upstream model (web search surfaces as `web_search` events)
-- **Other tools** — non-streaming requests are executed **server-side** (built-in `list_files` / `shell`, extensible in `app/tools.py`) and results are returned as message content; with `stream: true`, standard OpenAI `tool_calls` are returned for the client to execute and feed back via `role: "tool"`
-
-Non-streaming example (server-side `list_files` execution):
-
-```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Authorization: Bearer sk-mimo" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.6-flash",
-    "messages": [
-      {"role": "user", "content": "Use the list_files tool to show what files are in the current directory"}
-    ],
-    "tools": [{
-      "type": "function",
-      "function": {
-        "name": "list_files",
-        "description": "List files and folders in a directory.",
-        "parameters": {
-          "type": "object",
-          "properties": {"path": {"type": "string", "description": "Directory path, defaults to current directory"}},
-          "required": []
-        }
-      }
-    }]
-  }'
-```
-
-Results are returned directly as message content (`finish_reason: "stop"`) — no client-side execution needed (output labels are Chinese, as produced by the server):
-
-```json
-{
-  "choices": [{
-    "finish_reason": "stop",
-    "message": {
-      "role": "assistant",
-      "content": "[工具执行: list_files]\n  目录: .\n  文件(3): a.txt, b.jpg, main.py\n  文件夹(2): app, web\n"
-    }
-  }]
-}
-```
-
-With `stream: true`, standard `tool_calls` are returned (`finish_reason: "tool_calls"`) for the client to execute and feed back via `role: "tool"`:
-
-```json
-{
-  "choices": [{
-    "finish_reason": "tool_calls",
-    "message": {
-      "role": "assistant",
-      "content": null,
-      "tool_calls": [{
-        "id": "call_abc123...",
-        "type": "function",
-        "function": {
-          "name": "list_files",
-          "arguments": "{\"path\": \".\"}"
-        }
-      }]
-    }
-  }]
-}
-```
-
-### 7. Deep Thinking
-
-Use the `reasoning_effort` parameter to enable deep thinking:
+- **Client tools** — names declared in `tools` are returned as standard `tool_calls` (streaming) or `function_call` (Responses); the client executes and returns `role: "tool"`
+- **Server tools** — built-in `list_files`, `shell` (10s timeout, dangerous commands blocked), and `contexts_tool` (cross-turn memory) run on the server for non-streaming requests and their results become the reply
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -365,665 +215,259 @@ curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "mimo-v2.5-pro",
-    "messages": [
-      {"role": "user", "content": "Prove that sqrt(2) is irrational"}
-    ],
+    "messages": [{"role": "user", "content": "Use list_files to list the current directory"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "list_files",
+        "description": "List files and folders.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": []}
+      }
+    }]
+  }'
+```
+
+Supported formats: MiMoML (`<|MiMoML|tool_calls>`), `<antml:invoke>`, `TOOL_CALL:`, JSON, `<tool_call>` XML, and `<function_call>`, with noise tolerance, JSON repair, schema normalization, CDATA protection, and residual cleanup.
+
+### 7. Deep reasoning
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-mimo" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mimo-v2.5-pro",
+    "messages": [{"role": "user", "content": "Prove that sqrt(2) is irrational"}],
     "reasoning_effort": "high",
     "stream": true
   }'
 ```
 
-Streaming responses include a `reasoning` field (corresponding to MiMo's `<think>` block), output separately from text content.
+Reasoning is emitted as `reasoning` / `reasoning_content`, separated from the answer.
 
-### 8. Model Discovery & Refresh
-
-Model list is **auto-discovered at startup** from `https://aistudio.xiaomimimo.com/open-apis/bot/config`, no manual config needed.
-> **⚠️ Ghost Model Note**: MiMo web client didn't clean up old model names. Dynamic discovery returns ~16 models (including v2-flash, v2-pro, v2-omni, v2.1 series, etc.), but **only the latest numbered series actually works** (currently `mimo-v2.5`, `mimo-v2.5-pro`, plus TTS/ASR). Old model names may fail or return empty responses — this is normal.
+### 8. Model refresh
 
 ```bash
-# Force refresh model list
 curl -X POST http://localhost:8080/v1/models/refresh \
   -H "Authorization: Bearer sk-mimo"
 ```
 
+> Always rely on `/v1/models` — upstream model IDs change and old ones are retired.
+
 ### 9. Responses API
-
-OpenAI's latest Responses API format, `/v1/responses` endpoint:
-
-```bash
-curl http://localhost:8080/v1/responses \
-  -H "Authorization: Bearer sk-mimo" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5-pro",
-    "input": [
-      {"role": "user", "content": "Hello"}
-    ]
-  }'
-```
-
-Supports streaming (`"stream": true`), tool calling, deep thinking, system instructions, etc. See [Responses API](#responses-api) below for details.
-
-## 9. Anthropic Messages API
-
-MiMo2API v2.0.0 adds full Anthropic Messages API compatibility. Just swap the API endpoint and key:
-
-```bash
-# Non-streaming
-curl -X POST http://localhost:8080/v1/messages \
-  -H "x-api-key: sk-mimo" \
-  -H "Content-Type: application/json" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "mimo-v2.5",
-    "max_tokens": 1024,
-    "messages": [
-      {"role": "user", "content": "Hello"}
-    ]
-  }'
-
-# Streaming
-curl -N -X POST http://localhost:8080/v1/messages \
-  -H "x-api-key: sk-mimo" \
-  -H "Content-Type: application/json" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "mimo-v2.5",
-    "max_tokens": 1024,
-    "stream": true,
-    "messages": [
-      {"role": "user", "content": "Tell me a story"}
-    ]
-  }'
-```
-
-### Supported Endpoints (9)
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/v1/messages` | POST | Send message (streaming/non-streaming, with thinking) |
-| `/v1/messages/count_tokens` | POST | Count tokens (local estimation, requires tiktoken) |
-| `/v1/messages/{message_id}` | GET | Retrieve stored message |
-| `/v1/messages/batches` | POST | Create batch task |
-| `/v1/messages/batches` | GET | List batches |
-| `/v1/messages/batches/{batch_id}` | GET | Get batch details |
-| `/v1/messages/batches/{batch_id}/cancel` | POST | Cancel batch |
-| `/v1/messages/batches/{batch_id}/results` | GET | Download results JSONL |
-| `/v1/messages/batches/{batch_id}` | DELETE | Delete batch |
-
-### Anthropic Model Name Aliases
-
-Tools like Claude Code CLI expect Anthropic-style model names and cannot directly use `mimo-*` native names. This proxy auto-maps them internally:
-
-| Claude Model | → MiMo Internal |
-|---|---|
-| `claude-opus-4-6` | `mimo-v2.5-pro` |
-| `claude-sonnet-4-6` | `mimo-v2.5` |
-| `claude-haiku-4-5` | `mimo-v2.5` |
-| `claude-sonnet-4-5` | `mimo-v2.5` |
-| `claude-opus-4-1` | `mimo-v2.5-pro` |
-| `claude-opus-4-0` | `mimo-v2.5-pro` |
-| `claude-sonnet-4-0` | `mimo-v2.5` |
-| `claude-3-7-sonnet` | `mimo-v2.5` |
-| `claude-3-5-sonnet` | `mimo-v2.5` |
-| `claude-3-opus` | `mimo-v2.5-pro` |
-| `claude-3-sonnet` | `mimo-v2.5` |
-| `claude-3-haiku` | `mimo-v2.5` |
-
-> ⚠️ **Important:** The web version currently serves the **V2.6 series** (`mimo-v2.6-pro`, `mimo-v2.6-flash`; TTS/ASR remain on v2.5). The V2.5 chat models were retired upstream on 2026-10-21 and no longer return output. Let `/v1/models` discover the list; do not hardcode model IDs.
-
-Also supports search/nothinking variants. MiMo native names (`mimo-*`) continue to work directly; `/v1/models` output is unchanged, not affecting other software.
-
-### Authentication
-
-Anthropic clients use the `x-api-key` header (RikkaHub auto-switches), also compatible with `Authorization: Bearer`:
+| `/v1/responses` | POST | Create a response (streaming or not) |
+| `/v1/responses/input_tokens` | POST | Estimate input tokens locally |
+| `/v1/responses/compact` | POST | Compact a response |
+| `/v1/responses/{id}/compact` | POST | Compact by id |
+| `/v1/responses/{id}/cancel` | POST | Cancel |
+| `/v1/responses/{id}` | GET | Retrieve |
+| `/v1/responses/{id}/input_items` | GET | List input items |
+| `/v1/responses/{id}` | DELETE | Delete |
 
 ```bash
-# x-api-key (native Anthropic)
-curl -H "x-api-key: sk-mimo" ...
-
-# Authorization Bearer (backward compatible)
-curl -H "Authorization: Bearer sk-mimo" ...
-```
-
-### Thinking Chain
-
-MiMo's `<think>` tag content is auto-converted to Anthropic thinking blocks. Streaming responses output content blocks in **thinking → text → tool_use** order:
-
-```
-message_start
-  content_block_start (thinking)
-    content_block_delta (thinking_delta ×N)
-  content_block_stop
-  content_block_start (text)
-    content_block_delta (text_delta ×N)
-  content_block_stop
-message_delta + message_stop
-```
-
-### Tool Calling
-
-Supports Anthropic-format tool definitions (`input_schema` → OpenAI `parameters` auto-conversion):
-
-```bash
-curl -X POST http://localhost:8080/v1/messages \
-  -H "x-api-key: sk-mimo" \
-  -H "Content-Type: application/json" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{
-    "model": "mimo-v2.5",
-    "max_tokens": 1024,
-    "messages": [
-      {"role": "user", "content": "What time is it?"}
-    ],
-    "tools": [{
-      "name": "get_time",
-      "description": "Get current time",
-      "input_schema": {"type": "object", "properties": {}}
-    }]
-  }'
-```
-
-Returns Anthropic-format `tool_use` blocks:
-
-```json
-{
-  "content": [
-    {"type": "tool_use", "id": "tu_xxx", "name": "get_time", "input": {}}
-  ],
-  "stop_reason": "tool_use"
-}
-```
-
-> **Note:** MiMo's tool calling is text-based TOOL_CALL format simulation, not native function calling.
-
-## Tool Calling Details
-
-MiMo API itself **does not** support OpenAI function calling format. This proxy implements it via **prompt injection + 6-strategy extraction + server-side execution**:
-
-### Prompt Injection
-
-OpenAI `tools` definitions are injected into the system message; the shape is controlled by `tools_passthrough` (enabled by default):
-
-- **Non-passthrough (`false`, default)** — injects tools JSON + minimal MiMoML rule + available tool list; highest tool-call compliance (5/5 in tests), recommended for tool use
-- **Passthrough (`true`)** — injects only tools JSON + minimal rule (no list); lighter injection, slightly lower compliance (3/5):
-
-```xml
-<|MiMoML|tool_calls>
-  <|MiMoML|invoke name="list_files">
-    <|MiMoML|parameter name="path"><![CDATA[.]]></|MiMoML|parameter>
-  </|MiMoML|invoke>
-</|MiMoML|tool_calls>
-```
-
-### 6 Extraction Strategies (by priority)
-
-| Strategy | Format | Description |
-|----------|--------|-------------|
-| MiMoML | `<\|MiMoML\|tool_calls><\|MiMoML\|invoke name="X">...</\|MiMoML\|invoke></\|MiMoML\|tool_calls>` | Primary format, 7 noise variant tolerances |
-| antml | `<antml:invoke name="X"><antml:parameter name="K">V</antml:parameter></antml:invoke>` | Output format of MiMo v2.6 upstream built-in tools (search/scrape) |
-| TOOL_CALL | `TOOL_CALL: name(key=value)` | Legacy format fallback |
-| JSON | `{"name":"x","arguments":{...}}` | JSON block parsing |
-| XML | `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` | MiMo native XML |
-| Mixed | `<function_call>{"name":"x","arguments":{...}}</function_call>` | XML-wrapped JSON |
-
-### Fault Tolerance
-
-- **Noise tolerance** — Supports missing pipes, duplicate `<`, fullwidth `｜`, hyphen `mimoml-`, and 7 other format variants
-- **Fenced code blocks** — Automatically skips MiMoML examples inside markdown code blocks
-- **JSON repair** — Auto-fixes unquoted keys, missing array brackets, illegal backslashes
-- **Schema normalization** — Auto-converts non-string values to strings per tool schema
-- **CDATA protection** — content/command/prompt text parameters retain original strings
-- **Missing open tags** — Auto-restores wrapper when only closing tag is present
-
-### Response Cleanup
-
-After extraction, automatically cleans residual tool text from the response (MiMoML tags, XML tags, TOOL_CALL lines, JSON blocks, CDATA).
-
-### Server-Side Execution
-
-For non-streaming requests that yield tool calls, the server executes them directly and returns the formatted results as message content (`finish_reason: "stop"`):
-
-- **Registry** — `ToolRegistry` in `app/tools.py`, with built-in `list_files` (directory listing) and `shell` (command execution, 10s default timeout, dangerous-command blocking)
-- **Result formatting** — `format_tool_results` routes by tool name: `list_files` → directory/file/folder listing; `shell` → stdout / stderr / exit_code; unregistered tools → error description
-- **Extending** — register via `registry.register(Tool(name=..., parameters=..., execute=...))`, then add a matching display branch in `format_tool_results`
-- Built-in `search` / `scrape` bypass server-side execution — they run natively upstream
-
-### Streaming Sieve
-
-When tool calling is active and `stream: true`, the `tool_sieve` engine scans the MiMo response stream character by character, separating **content** from **tool call text** in real time:
-
-- **Content** → immediately emitted as `delta.content` chunks, client displays progressively
-- **Tool calls** → buffered until stream ends, parsed, and output as `tool_calls` for the client to execute (OpenAI standard semantics: the client executes and feeds results back via `role: "tool"`, which the proxy converts to `[tool_result id=...]` text for the upstream)
-
-Non-sieve mode (no-tools streaming, non-streaming) is unaffected, maintaining the original logic. Detection supports three formats: `TOOL_CALL:`, `<tool_call>`, `<function=`, while whitelisting `<think>` deep thinking tags.
-
-
-## TTS Speech Synthesis
-
-Endpoint: `POST /v1/audio/speech` (OpenAI Compatible)
-
-Text-to-speech converts input text into natural, fluent speech output. Supports preset voices, voice design, voice cloning, and more.
-
-> 📖 [Official Documentation](https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/audio/speech-synthesis-v2.5)
-
-### Supported Models
-
-| Model ID | Function | Voice Source | Notes |
-|----------|----------|--------------|-------|
-| `mimo-v2.5-tts` | Use preset premium voices | Preset voice list | Supports singing mode, no voice design/clone |
-| `mimo-v2.5-tts-voicedesign` | Customize voice via text description | Auto-generated from text | No singing, preset voices, or voice clone |
-| `mimo-v2.5-tts-voiceclone` | Clone any voice from audio sample | Audio sample cloning | No singing, preset voices, or voice design |
-
-### Basic Usage
-
-```bash
-curl -X POST http://localhost:8080/v1/audio/speech \
-  -H "Authorization: Bearer ***" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5-tts",
-    "input": "Hello, world!",
-    "voice": "alloy"
-  }' \
-  --output speech.wav
-```
-
-### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| model | string | mimo-v2.5-tts | Model name |
-| input | string | (required) | Text to synthesize |
-| voice | string | alloy | Voice name (preset or base64 audio) |
-| speed | float | 1.0 | Speech rate (0.5-2.0) |
-| response_format | string | wav | Output format |
-| style | string | (empty) | Voice description for voicedesign model |
-
-### Preset Voices
-
-Only `mimo-v2.5-tts` model supports preset voices.
-
-| OpenAI Voice | MiMo Voice ID | Language | Gender |
-|--------------|---------------|----------|--------|
-| alloy | BingTang | Chinese | Female |
-| echo | MoLi | Chinese | Female |
-| fable | BaiHua | Chinese | Male |
-| onyx | SuDa | Chinese | Male |
-| nova | Mia | English | Female |
-| shimmer | Chloe | English | Female |
-| - | Milo | English | Male |
-| - | Dean | English | Male |
-
-> 💡 You can also use MiMo native voice IDs (e.g., `mimo_default`) as the `voice` parameter.
-
-### Voice Design (voicedesign)
-
-Generate custom voice from text description, no reference audio needed:
-
-```bash
-curl -X POST http://localhost:8080/v1/audio/speech \
-  -H "Authorization: Bearer ***" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5-tts-voicedesign",
-    "input": "Hello, world!",
-    "voice": "alloy",
-    "style": "A gentle, sweet female voice, moderate speed"
-  }' \
-  --output speech.wav
-```
-
-### Voice Clone (voiceclone)
-
-Clone any voice from audio sample, `voice` parameter takes reference audio in base64:
-
-```bash
-curl -X POST http://localhost:8080/v1/audio/speech \
-  -H "Authorization: Bearer ***" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5-tts-voiceclone",
-    "input": "This is speech generated with cloned voice.",
-    "voice": "data:audio/wav;base64,UklGRi..."
-  }' \
-  --output speech.wav
-```
-
-### voicedesign vs voiceclone
-
-| Feature | voicedesign | voiceclone |
-|---------|-------------|------------|
-| Voice source | Text description | Audio sample |
-| Reference audio needed | No | Yes |
-| Control method | `style` parameter | `voice` parameter |
-| Use case | Quick style generation | Precise voice replication |
-
----
-
-## ASR Speech Recognition
-
-Endpoint: `POST /v1/audio/transcriptions` (OpenAI Whisper Compatible)
-
-Speech recognition converts input audio into text output. Suitable for meeting transcription, lyrics recognition, dialect transcription, noisy recordings, and more.
-
-> 📖 [Official Documentation](https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/audio/Speech-Recognition)
-
-### Supported Model
-
-Currently only supports `mimo-v2.5-asr` model.
-
-### Core Capabilities
-
-- **Multi-language** — Chinese/English bilingual recognition with automatic language detection, native support for Cantonese, Wu, Minnan, Sichuan dialect
-- **High robustness** — Stable recognition in noisy, far-field, overlapping speech conditions; supports lyrics with accompaniment
-- **Precise recognition** — Accurately recognizes poetry, technical terms, names/places; auto-generates punctuation
-
-### Basic Usage
-
-```bash
-curl -X POST http://localhost:8080/v1/audio/transcriptions \
-  -H "Authorization: Bearer ***" \
-  -F "file=@audio.mp3" \
-  -F "language=auto"
-```
-
-Returns:
-
-```json
-{"text": "Recognized text content"}
-```
-
-### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| file | file | (required) | Audio file (wav/mp3) |
-| model | string | mimo-v2.5-asr | Model name (optional) |
-| language | string | auto | Language code (auto/zh/en etc.) |
-| response_format | string | json | Response format: json or text |
-
-### Supported Audio Formats
-
-Supports `wav` and `mp3` format audio files. Base64 encoded string size limit is **10MB**.
-
-| Format | MIME Type |
-|--------|-----------|
-| wav | audio/wav |
-| mp3 | audio/mpeg |
-
-### Examples
-
-```bash
-# Recognize Chinese audio
-curl -X POST http://localhost:8080/v1/audio/transcriptions \
-  -H "Authorization: Bearer ***" \
-  -F "file=@meeting.wav" \
-  -F "language=zh"
-
-# Recognize English audio
-curl -X POST http://localhost:8080/v1/audio/transcriptions \
-  -H "Authorization: Bearer ***" \
-  -F "file=@speech.mp3" \
-  -F "language=en"
-
-# Auto-detect language
-curl -X POST http://localhost:8080/v1/audio/transcriptions \
-  -H "Authorization: Bearer ***" \
-  -F "file=@audio.wav" \
-  -F "language=auto"
-```
-
----
-## Responses API
-
-Endpoint: `POST /v1/responses`
-
-MiMo2API fully implements the OpenAI Responses API format, supporting the same underlying capabilities as Chat Completions.
-
-### Differences from Chat Completions
-
-| | Chat Completions | Responses API |
-|---|---|---|
-| Endpoint | `/v1/chat/completions` | `/v1/responses` |
-| Message field | `messages` | `input` |
-| System instructions | `messages[role=system]` | `instructions` |
-| Tool format | `tool.function.name` | `tool.name` |
-| Response format | `choices[0].message` | `output[]` array |
-| Thinking content | `reasoning_content` | `output[type=reasoning]` |
-| Tool call | `message.tool_calls` | `output[type=function_call]` |
-
-### Basic Usage
-
-```bash
-# Non-streaming
 curl http://localhost:8080/v1/responses \
   -H "Authorization: Bearer sk-mimo" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "mimo-v2.5-pro",
-    "input": [{"role": "user", "content": "Hello"}]
-  }'
-
-# Streaming (SSE)
-curl http://localhost:8080/v1/responses \
-  -H "Authorization: Bearer sk-mimo" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "mimo-v2.5-pro",
-    "input": [{"role": "user", "content": "Tell me a story"}],
+    "input": [{"role": "user", "content": "Hello"}],
     "stream": true
   }'
 ```
 
-### Tool Calling
+Supports `instructions`, `tools` (top-level `name`, also accepts the `function` nesting), `text.format` (json_object / json_schema), `previous_response_id` / `conversation` (sticky account per conversation chain), tool calls, and reasoning. Output order is reasoning → function_call → message.
+
+## TTS
+
+Endpoint: `POST /v1/audio/speech` (OpenAI compatible)
+
+| Model ID | Purpose | Notes |
+|----------|---------|-------|
+| `mimo-v2.5-tts` | Preset voices | Singing supported; no voice design/clone |
+| `mimo-v2.5-tts-voicedesign` | Voice from a text description | No singing, presets, or clone |
+| `mimo-v2.5-tts-voiceclone` | Clone from an audio sample | `voice` carries the reference audio as base64 |
 
 ```bash
-curl http://localhost:8080/v1/responses \
+curl -X POST http://localhost:8080/v1/audio/speech \
   -H "Authorization: Bearer sk-mimo" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "mimo-v2.5-pro",
-    "input": [{"role": "user", "content": "What time is it?"}],
-    "tools": [{
-      "type": "function",
-      "name": "get_time",
-      "description": "Get current time",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "timezone": {"type": "string"}
-        }
-      }
-    }]
-  }'
+    "model": "mimo-v2.5-tts",
+    "input": "Hello, world!",
+    "voice": "nova",
+    "style": "warm and natural, moderate pace"
+  }' \
+  --output speech.wav
 ```
 
-> **Tool format note:** Responses API `tools` has no `function` nesting layer; `name` is at the top level (unlike Chat Completions' `tool.function.name`). MiMo2API supports both formats.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| model | string | mimo-v2.5-tts | Model id |
+| input | string | (required) | Text to synthesize |
+| voice | string | alloy | Preset voice; base64 audio for voiceclone |
+| speed | float | 1.0 | 0.5–2.0 |
+| response_format | string | wav | Output format |
+| style | string | (empty) | voicedesign description / style hint |
 
-### Response Format
+Preset mapping: `alloy`→冰糖, `echo`→茉莉, `fable`→白桦, `onyx`→苏打, `nova`→Mia, `shimmer`→Chloe (plus native IDs such as Milo / Dean). Tags like `(sing)` and `[sigh]`, `[chuckle]` are supported.
 
-```json
-{
-  "output": [
-    {
-      "type": "reasoning",
-      "summary": [{"type": "summary_text", "text": "Model thinking..."}]
-    },
-    {
-      "type": "function_call",
-      "id": "fc_abc123...",
-      "call_id": "call_xyz789...",
-      "name": "get_time",
-      "arguments": "{}"
-    },
-    {
-      "type": "message",
-      "role": "assistant",
-      "status": "completed",
-      "content": [{"type": "output_text", "text": "The current time is..."}]
-    }
-  ]
-}
-```
+## ASR
 
-`output` is ordered: reasoning (if present) → function_call (if present) → message.
-
-## Management Commands
+Endpoint: `POST /v1/audio/transcriptions` (OpenAI Whisper compatible)
 
 ```bash
-# Foreground (Ctrl+C to stop)
-./venv/bin/python main.py
-
-# Background
-nohup ./venv/bin/python main.py > mimo.log 2>&1 &
-echo $! > mimo.pid
-
-# Stop from PID file
-kill $(cat mimo.pid)
-
-# Stop by process name
-pkill -f "python main.py"
-
-# Watch real-time logs
-tail -f mimo.log
-
-# Check process status
-ps aux | grep "python main.py"
-
-# Check port usage
-lsof -i :8080
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -H "Authorization: Bearer sk-mimo" \
+  -F "file=@audio.mp3" \
+  -F "language=en"
 ```
 
-**After Startup:**
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| file | (required) | wav / mp3, base64 size ≤ 10MB |
+| model | mimo-v2.5-asr | Model id (optional) |
+| language | auto | auto / zh / en / … |
+| response_format | json | json or text |
 
-| Address | Description |
-|---------|-------------|
-| `http://localhost:8080` | Web admin panel (configure accounts) |
-| `http://localhost:8080/v1` | OpenAI + Anthropic compatible API root |
-| `http://localhost:8080/docs` | Swagger API documentation |
-| `http://localhost:8080/v1/messages` | Anthropic Messages API |
-| `http://localhost:8080/v1/responses` | OpenAI Responses API |
+Handles Mandarin/English plus Cantonese, Wu, Hokkien, Sichuanese and other dialects, with automatic punctuation.
 
-## Project Structure
+## Project Layout
 
 ```
 MiMo2API/
-├── main.py                  # Entry point, FastAPI app creation + uvicorn startup
-├── deploy.sh                # One-click deploy script (install deps, init config)
-├── requirements.txt         # Python dependencies
-├── config.example.json      # Config file template
-├── config.json              # Actual config (.gitignore, contains credentials)
+├── main.py                  # entry: libs/ bootstrap, logging, FastAPI, uvicorn
+├── reset_admin_password.py  # admin password reset CLI
+├── LICENSE                  # MIT license
 ├── app/
-    ├── __init__.py
-    ├── routes.py            # API routes (chat/models/admin panel/account CRUD)
-    ├── anthropic_routes.py  # Anthropic Messages API routes (9 endpoints)
-    ├── anthropic.py         # Anthropic ↔ OpenAI format conversion core
-    ├── batch.py             # Anthropic batch tasks + count_tokens
-    ├── models.py            # OpenAI compatible data models (Pydantic)
-    ├── mimo_client.py       # MiMo API client (HTTP SSE stream handling)
-    ├── config.py            # Config management (multi-account, thread-safe, round-robin)
-    ├── utils.py             # Utility functions (cURL parsing, image upload, message building)
-    ├── tool_sieve.py        # Streaming sieve engine (real-time tool call / content separation)
-    ├── tool_call.py         # Tool calling (prompt injection + 6-strategy extraction + cleanup)
-    ├── tools.py             # Tool registry & server-side execution (list_files / shell)
-    ├── usage_store.py       # Usage data persistence
-    ├── session_store.py     # Session management (fingerprint-based conversationId continuation)
-    ├── response_store.py    # Responses API record persistence
-    └── web/
-        └── index.html       # Web admin panel
+│   ├── routes.py            # OpenAI-compatible routes + admin API
+│   ├── mimo_client.py       # upstream HTTP/SSE client
+│   ├── anthropic_routes.py  # Anthropic Messages layer (not mounted)
+│   ├── anthropic.py         # Anthropic ↔ OpenAI conversion (not mounted)
+│   ├── batch.py             # Anthropic batches (not mounted)
+│   ├── models.py            # Pydantic models
+│   ├── config.py            # config manager (encrypted, account binding)
+│   ├── token_manager.py     # serviceToken renewal
+│   ├── login_capture.py     # Playwright cookie capture (optional tool)
+│   ├── session_store.py     # fingerprint continuation / expiry
+│   ├── context_compressor.py# compression scheduler
+│   ├── context_manager.py   # summarization / token estimation
+│   ├── summary_model.py     # optional external summary model
+│   ├── contexts_tool.py     # contexts_tool definition
+│   ├── tool_call.py         # tool injection + extraction
+│   ├── tool_sieve.py        # streaming body/tool sieve
+│   ├── tools.py             # server-side tool registry
+│   ├── usage_store.py       # usage stats
+│   ├── response_store.py    # Responses records
+│   ├── logging_setup.py     # daily logs
+│   ├── paths.py             # data/ paths
+│   ├── pure_crypto.py       # pure-python Fernet
+│   ├── utils.py             # message building / uploads / cURL parsing
+│   ├── auth.py              # admin basic auth
+│   └── __init__.py
+├── libs/                    # vendored pure-python dependencies
+├── web/index.html           # admin panel
+└── data/                    # created at runtime (config/key/sessions/logs/usage)
 ```
 
-## Configuration Reference
+> `anthropic_routes.py` / `anthropic.py` / `batch.py` are an Anthropic Messages compatibility layer that `main.py` does not mount; they are kept for potential future use.
 
-Full `config.json` configuration:
+## Configuration
 
-```json
-{
-  "api_keys": "sk-mimo,sk-another",
-  "mimo_accounts": [
-    {
-      "service_token": "eyJ...",
-      "user_id": "123456",
-      "xiaomichatbot_ph": "abc123...",
-      "is_valid": true,
-      "login_time": "04-26 17:00",
-      "last_test": "04-26 17:05"
-    }
-  ],
-  "models": []
-}
-```
+`data/config.json` (created on first start; sensitive fields are `enc:v1:` ciphertext — do not edit by hand):
 
-| Config Item | Description | Default |
-|-------------|-------------|---------|
-| `api_keys` | Comma-separated API key list | `sk-mimo` |
-| `mimo_accounts` | MiMo account list (multiple allowed) | `[]` |
-| `models` | Custom model list (empty = auto-discovery) | `[]` |
+| Key | Description | Default |
+|-----|-------------|---------|
+| `api_keys` | Comma-separated API keys | `sk-mimo` |
+| `admin_password` | Admin password (encrypted) | `admin` |
+| `mimo_accounts` | MiMo accounts, see below | `[]` |
+| `models` | Custom model list (empty = auto-discover) | `[]` |
+| `tools_passthrough` | Tool injection mode; false injects the tool list (recommended) | `false` |
+| `compression_mode` | `compress` (rolling summary) / `truncate` | `compress` |
+| `summary_api_url` / `summary_api_key` / `summary_model` | Optional external summary model | empty |
 
-**Environment variable:** `PORT` — listening port (default `8080`)
+`mimo_accounts[]` fields:
 
-## Dependencies
+| Field | Required | Description |
+|-------|----------|-------------|
+| `service_token` | ✅ | `serviceToken` (encrypted) |
+| `user_id` | ✅ | `userId` (encrypted) |
+| `xiaomichatbot_ph` | ✅ | Session marker (encrypted) |
+| `pass_token` | optional | `passToken` for auto-renewal (encrypted) |
+| `c_user_id` | optional | `cUserId` for renewal (encrypted) |
+| `login_time` / `last_test` / `is_valid` | auto | Import time / last test / validity |
 
-- **Python 3.10+**
-- FastAPI 0.115
-- uvicorn 0.32
-- httpx 0.27
-- Pydantic v1
+**Environment variables:**
 
-```bash
-pip install -r requirements.txt
-```
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PORT` | `8080` | Listen port |
+| `HOST` | `0.0.0.0` | Listen address (`127.0.0.1` for local-only) |
+| `MIMO_CLIENT_TIMEOUT` | `0` (none) | Upstream stream timeout (s) |
+| `MIMO_LOG_LEVEL` | `INFO` | Log level |
+| `MIMO_LOG_KEEP_DAYS` | `30` | Log retention (days) |
+| `MIMO_MAX_QUERY_CHARS` | `1048576` | Max query characters |
+| `MIMO_REFRESH_URL` | Xiaomi serviceLogin | Renewal endpoint override |
+| `MIMO_REFRESH_SID` | `mimo_ai_studio` | Renewal service sid |
+| `MIMO_REFRESH_BEFORE_SEC` | `72000` | Renew this many seconds before expiry |
 
-## Limitations & Known Issues
+## Runtime Data
 
-| Limitation | Description |
-|------------|-------------|
-| Token validity & silent downgrade | serviceToken expires in ~24h. After expiry, basic chat (2.5 series) may still work, but **mimo-v2.5 multimodal vision** silently fails. Admin panel "Test Connection" only checks the normal chat endpoint and cannot detect this issue. Fix requires logging out and re-logging in via the web UI; see FAQ below |
-| Multimodal models | `mimo-v2.5` support vision; all models support file upload and image OCR text extraction |
-| Concurrency limit | Depends on MiMo server-side limits (typically 1-2 concurrent/account); multiple accounts help mitigate |
-| No Embeddings | Only Chat Completions and Responses endpoints implemented |
-| Non-streaming uses SSE internally | MiMo API only provides SSE streams; non-streaming requests buffer all SSE events then merge |
+Everything mutable lives under `data/` (created on first start):
+
+| File | Description |
+|------|-------------|
+| `config.json` | App config (sensitive fields encrypted) |
+| `.secret_key` | Encryption key (**back it up with config.json**) |
+| `sessions.json` | Fingerprint ↔ conversationId (3-day TTL, max 20 per account) |
+| `usage.json` | Usage stats |
+| `responses.json` | Responses API records |
+| `contexts.json` | contexts_tool memory |
+| `logs/mimo2api-YYYY-MM-DD.log` | Daily runtime logs |
+
+## Limitations
+
+| Limitation | Details |
+|------------|---------|
+| Token lifetime | `serviceToken` lasts ~24h; `passToken` enables auto-renewal. After expiry plain chat may still work but multimodal vision degrades silently; the panel "Test" only checks plain chat |
+| Concurrency | Upstream allows ~1–2 concurrent requests per account; use multiple accounts. This proxy serializes upstream calls per account by default |
+| No embeddings | `/v1/embeddings` returns 501 |
+| Non-streaming uses SSE | MiMo only streams; non-streaming requests buffer the entire stream |
+| Anthropic API | Code retained but not mounted in `main.py` |
+| Model IDs | Always use `/v1/models`; old IDs are retired |
 
 ## FAQ
 
-**Q: Why do I get 401 "invalid api key"?**
-A: Check that the `Authorization` header carries the correct API Key. Default is `sk-mimo`, configurable in `config.json`.
+**401 "invalid api key"?**
+Check `Authorization: Bearer <key>` or `x-api-key` against `api_keys` (default `sk-mimo`).
 
-**Q: Why 503 "no mimo account"?**
-A: No accounts configured in the admin panel, or all accounts have expired. Log in at http://localhost:8080 and add valid accounts.
+**503 "no mimo account"?**
+No account configured, or all invalid — re-import cookies.
 
-**Q: Image upload fails? Model says "no image seen"?**
-A: Usually caused by abnormal server-side session state; simply re-obtaining cookies is ineffective. Correct steps:
-1. Open https://aistudio.xiaomimimo.com in browser
-2. **Log out** (must log out, not just refresh)
-3. Log back in
-4. Re-import cookies in the admin panel
-If the account is restricted, switch to another account.
+**Image upload fails / the model doesn't see the image?**
+Make sure `serviceToken` is fresh. Fix: open https://aistudio.xiaomimimo.com → **log out** (not just refresh) → log in → re-import the cookie. If the account is restricted, switch accounts.
 
-**Q: mimo-v2.5 multimodal vision suddenly fails, but test connection shows OK?**
-A: This is the **silent downgrade** phenomenon after serviceToken expiry. MiMo API enforces stricter credential validation for multimodal vision than for regular chat. After token expiry:
-- Basic chat (flash/pro) may still work normally
-- Admin panel "Test Connection" also shows OK (it only checks the normal chat endpoint)
-- But multimodal vision returns nonsense results or errors
+**tool_call not extracted?**
+Check `data/logs/`; prefer pro models and keep `tools_passthrough=false` (injects the tool list, higher compliance).
 
-**Symptom check:** If normal chat works but multimodal vision suddenly fails, it's likely credential expiry.
-**Fix:** Same as above — log out from the web UI, log back in, re-import new cookies. If new cookies still don't work, try another account.
+**Can I expose it publicly?**
+Yes. Use `HOST=127.0.0.1` behind Nginx with HTTPS, and change the default API key and admin password.
 
-**Q: tool_call extraction not working?**
-A: Check logs to confirm response content. If MiMo doesn't output tool calling format as expected, the prompt may not be clear enough, or the model may have limited comprehension. Recommend using `mimo-v2.5-pro` for tool calling.
-
-**Q: Can this be deployed on a public server?**
-A: Yes, but change the default API Key (`sk-mimo` is too simple). Recommend using Nginx reverse proxy + HTTPS.
+**Login fails after moving machines?**
+`data/.secret_key` no longer matches `data/config.json`. Run `python3 reset_admin_password.py`, then re-import account cookies.
 
 ## License
 
-MIT License
+This project is released under the MIT License. See [LICENSE](LICENSE).
 
 ---
 
-**Credits:**
+**Acknowledgements:**
 
-- Xiaomi MiMo AI Studio for providing the base API service.
-- [GoblinHonest/mimo2api_mimoapi](https://github.com/GoblinHonest/mimo2api_mimoapi) — Session management (message fingerprint-based MiMo conversationId continuation) design reference.
-- [CJackHwang/ds2api](https://github.com/CJackHwang/ds2api) — DSML tool calling format and streaming sieve engine design reference.
+- Xiaomi MiMo AI Studio for the underlying service
+- [GoblinHonest/mimo2api_mimoapi](https://github.com/GoblinHonest/mimo2api_mimoapi) — session-fingerprint continuation design
+- [CJackHwang/ds2api](https://github.com/CJackHwang/ds2api) — tool-call format and streaming-sieve design
+
+
