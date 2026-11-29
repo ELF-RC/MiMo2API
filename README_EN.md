@@ -24,6 +24,7 @@ Forked from https://github.com/Fly143/MiMo2API
 - [Runtime Data](#runtime-data)
 - [Limitations](#limitations)
 - [FAQ](#faq)
+- [Disclaimer](#disclaimer)
 - [License](#license)
 
 ## Features
@@ -457,6 +458,14 @@ Yes. Use `HOST=127.0.0.1` behind Nginx with HTTPS, and change the default API ke
 
 **Login fails after moving machines?**
 `data/.secret_key` no longer matches `data/config.json`. Run `python3 reset_admin_password.py`, then re-import account cookies.
+
+## Disclaimer
+
+- This project is for **personal learning, research, and private use only**. It is not affiliated with, endorsed by, or connected to Xiaomi or its affiliates.
+- You are responsible for ensuring your use complies with the Xiaomi MiMo AI Studio terms of service and applicable laws. Any consequences arising from use of this project (including but not limited to account restrictions or bans, service interruption, data loss, or legal liability) are borne solely by the user.
+- Do not use this project for commercial purposes, bulk abuse, circumventing payment, or any activity that infringes the rights of others.
+- The project is provided "as is", without warranties of any kind, express or implied. The authors make no guarantees regarding availability, stability, or security.
+- Credentials are stored only in the local `data/` directory. Keep them safe and back them up; never expose the service or keep default keys in a public environment.
 
 ## License
 
